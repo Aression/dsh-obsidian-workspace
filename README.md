@@ -9,7 +9,7 @@
 [![Status: v0.2 beta](https://img.shields.io/badge/status-v0.2%20beta-F59E0B)](#验证状态)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-22C55E.svg)](CONTRIBUTING.md)
 
-[亮点](#亮点) · [工作原理](#它如何工作) · [快速开始](#快速开始) · [日常使用](#日常使用) · [工具](#七个工具) · [自动整理与边界](#自动整理与写入边界) · [dsh-mnemon 联动](#与-dsh-mnemon-联动) · [验证状态](#验证状态) · [贡献](#贡献)
+[亮点](#亮点) · [工作原理](#它如何工作) · [快速开始](#快速开始) · [日常使用](#日常使用) · [工具](#七个工具) · [自动整理与边界](#自动整理与写入边界) · [dsh-mnemon 联动](#与-dsh-mnemon-联动) · [验证状态](#验证状态) · [v0.3 计划](docs/v0.3-plan.md) · [贡献](#贡献)
 
 </div>
 
@@ -247,7 +247,14 @@ Obsidian → **打开文件夹作为仓库**（Open folder as vault）→ 选仓
 
 ## 路线图
 
-v0.2 之后的方向（非承诺）：
+### 下一步：v0.3.0（规划中，尚未实现）
+
+**项目归属、侧边栏项目看板与阶段性归档**——把 v0.2 的「1 个 DSH Workspace = 1 个项目」升级为「每个 session 属于一个项目」，让 agent 在开工时自动判断是新建项目还是延续旧项目；在 DSH 左侧栏看板查看项目状态、健康与过期 session，并可带理由手动触发归档；session 过期 7 天且有后续 session 时自动归档；用户说「项目结束」时走规定的项目归档目标；归档只保留有阶段性意义的内容，并必须通过一次全新独立上下文的对抗核查。
+
+- 完整设计、数据契约、迁移与 12 条验收剧本：[docs/v0.3-plan.md](docs/v0.3-plan.md)
+- 工作包： [Milestone #1 — v0.3.0](https://github.com/Aression/dsh-obsidian-workspace/milestone/1)（issues #1–#9）
+
+更远方向（非承诺）：
 
 - [ ] 在真实 DSH Desktop 长会话中验收自动触发、多文件提交、自动归档与跨日日志翻转，以及第二工作区
 - [ ] 补 mnemon 只读 recall 的联调与更多回归测试
