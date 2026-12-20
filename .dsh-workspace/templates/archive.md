@@ -6,7 +6,7 @@ summary: <一句话：这个归档包是什么>
 # source：相对 wikilink，指向包内保留的原件副本（快照里的主文件）
 source: "[[归档/<YYYY>/<slug>/快照/<主要材料文件>]]"
 # original_path：原位置，相对工作区根
-original_path: "<例如 项目/<slug>/ 或 协作/待回应/<file>.md>"
+original_path: "<例如 项目/<projectKey>/ 或 协作/待回应/<file>.md>"
 created: <原创建日期 YYYY-MM-DD>
 updated: <YYYY-MM-DD>
 ---

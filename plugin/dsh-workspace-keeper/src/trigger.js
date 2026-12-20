@@ -22,10 +22,15 @@ function pendingAgeMs(pending, nowMs) {
 /**
  * @returns {{run: boolean, reason: string, reasons: string[], detail: object}}
  */
-export function evaluateAutoTrigger({ pending = [], state = {}, config = {}, nowMs = Date.now(), lastActivityMs = null }) {
+export function evaluateAutoTrigger({ pending = [], state = {}, config = {}, runtime = null, nowMs = Date.now(), lastActivityMs = null }) {
   const t = config?.triggers ?? {};
   const day = localDay(new Date(nowMs));
-  const runsToday = state?.triggers?.autoRunsDay === day ? Number(state?.triggers?.autoRunsToday ?? 0) : 0;
+  // v0.2: auto-run budget and cooldown are profile-global (one vault, many
+  // tracked DSH workspaces), so a shared runtime ledger wins over the legacy
+  // per-project counter when supplied. Without it the old behaviour remains.
+  const runsToday = runtime
+    ? (runtime.day === day ? Number(runtime.autoRunsToday ?? 0) : 0)
+    : (state?.triggers?.autoRunsDay === day ? Number(state?.triggers?.autoRunsToday ?? 0) : 0);
   const detail = {
     pendingCount: pending.length,
     runsToday,
@@ -43,8 +48,8 @@ export function evaluateAutoTrigger({ pending = [], state = {}, config = {}, now
 
   if (runsToday >= Number(t.maxAutoRunsPerDay ?? 0)) return stop('daily-limit');
 
-  const lastAttempt = ts(state?.triggers?.lastAutoAttemptAt);
-  const lastRun = ts(state?.triggers?.lastRunAt);
+  const lastAttempt = Math.max(ts(state?.triggers?.lastAutoAttemptAt), ts(runtime?.lastAutoAttemptAt));
+  const lastRun = Math.max(ts(state?.triggers?.lastRunAt), ts(runtime?.lastAutoRunAt));
   const last = Math.max(lastAttempt, lastRun);
   const cooldownMs = Number(t.cooldownMinutes ?? 0) * 60000;
   if (last && nowMs - last < cooldownMs) {

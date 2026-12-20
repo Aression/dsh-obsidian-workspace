@@ -34,6 +34,12 @@ export const DEFAULT_CONFIG = {
     staleProjectDays: 14,
     coopOverdueGraceDays: 2,
     archiveMaxUnfiledDays: 3,
+    staleTaskDays: 7,
+    unboundTurnHours: 24,
+  },
+  tracking: {
+    excludePaths: [],
+    excludeWorkspaceIds: [],
   },
   curator: {
     maxPendingInPacket: 12,
@@ -92,6 +98,12 @@ export function normalizeConfig(raw) {
   h.staleProjectDays = numberIn(h.staleProjectDays, 14, 1, 3650);
   h.coopOverdueGraceDays = numberIn(h.coopOverdueGraceDays, 2, 0, 3650);
   h.archiveMaxUnfiledDays = numberIn(h.archiveMaxUnfiledDays, 3, 0, 3650);
+  h.staleTaskDays = numberIn(h.staleTaskDays, 7, 1, 3650);
+  h.unboundTurnHours = numberIn(h.unboundTurnHours, 24, 1, 8760);
+  if (!Array.isArray(cfg.tracking.excludePaths)) cfg.tracking.excludePaths = [];
+  cfg.tracking.excludePaths = cfg.tracking.excludePaths.filter((v) => typeof v === 'string' && v !== '');
+  if (!Array.isArray(cfg.tracking.excludeWorkspaceIds)) cfg.tracking.excludeWorkspaceIds = [];
+  cfg.tracking.excludeWorkspaceIds = cfg.tracking.excludeWorkspaceIds.filter((v) => typeof v === 'string' && v !== '');
 
   cfg.curator.maxPendingInPacket = Math.round(numberIn(cfg.curator.maxPendingInPacket, 12, 1, 100));
   cfg.mnemon.packageName = typeof cfg.mnemon.packageName === 'string' && cfg.mnemon.packageName

@@ -2,34 +2,43 @@
 
 # DSH Obsidian Workspace
 
-**给 DeepSeek Harness 的日常个人工作区：对话自动留下过程，静默 curator 整理成可追溯的记录、项目状态与承诺。**
+**给 DeepSeek Harness 的日常个人工作区：每个 DSH 工作区自动留下过程、接续任务，再由静默 curator 整理成可追溯的记录、项目状态与承诺。**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![DSH 0.3.0-rc.4](https://img.shields.io/badge/DSH-0.3.0--rc.4-5B5BD6)](docs/快速上手.md)
-[![Status: v0.1 beta](https://img.shields.io/badge/status-v0.1%20beta-F59E0B)](#验证状态)
+[![Status: v0.2 beta](https://img.shields.io/badge/status-v0.2%20beta-F59E0B)](#验证状态)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-22C55E.svg)](CONTRIBUTING.md)
 
-[亮点](#亮点) · [工作原理](#它如何工作) · [快速开始](#快速开始) · [薄插件](#薄插件-dsh-workspace-keeper) · [dsh-mnemon 联动](#与-dsh-mnemon-联动) · [安全与隐私](#安全与隐私) · [验证状态](#验证状态) · [贡献](#贡献)
+[亮点](#亮点) · [工作原理](#它如何工作) · [快速开始](#快速开始) · [日常使用](#日常使用) · [工具](#七个工具) · [自动整理与边界](#自动整理与写入边界) · [dsh-mnemon 联动](#与-dsh-mnemon-联动) · [验证状态](#验证状态) · [贡献](#贡献)
 
 </div>
 
-> **English TL;DR** — A local-first, Obsidian-based personal workspace for DeepSeek Harness (DSH). A thin DSH plugin captures top-level turns into append-only daily logs and queues a silent curator subagent that files facts, project state, commitments and archives into four human-readable zones. `dsh-mnemon` is an optional, one-way memory assist.
+> **English TL;DR** — A local-first, Obsidian-based personal workspace for DeepSeek Harness (DSH). A profile-global DSH plugin tracks every normal DSH workspace as a project, captures top-level turns into append-only logs, keeps cross-session tasks with a runtime task digest, and runs a silent curator subagent to file records, project state, commitments and archives. `dsh-mnemon` is an optional one-way memory assist.
 
 ## 为什么是它
 
-自由使用 coding agent 很容易变散：决定、下一步和承诺散落在几百轮对话里；会话归档之后，工作痕迹却还分散在聊天窗口里。
+自由使用 agent 很容易变散：决定、下一步和承诺散落在几百轮对话里；会话归档之后，工作痕迹却还留在聊天记录里。
 
-**DSH Obsidian Workspace 把「和 agent 一起工作」留下来。** 你照常对话；插件自动把每个顶层回合摘录进只追加的日志，并排队等一个静默 curator 子代理把值得留下的内容归入四个区。用 Obsidian 打开，就是一个可读、可编辑、可链接的 vault。
+**DSH Obsidian Workspace 把「和 agent 一起工作」留下来。** 你在任意普通 DSH 工作区照常对话；插件自动摘录每个顶层回合，把该工作区映射成 vault 里的一个项目，并让跨会话任务在每次模型请求前被看见。需要沉淀时，一个静默 curator 子代理把值得留下的内容归入四个区。用 Obsidian 打开，就是一个可读、可编辑、可链接的 vault。
 
 它不是聊天客户端，不是要你手工维护的第二套笔记，也不是黑盒记忆库：**原始摘录自动留下，整理由 keeper 做，判断仍归你。**
 
+### v0.2 的主要变化
+
+- **不用把会话开进 vault 了**：插件改为 DSH profile 全局；配置一次 `vaultRoot`，普通 DSH 工作区照常干活。**1 个 DSH Workspace = 1 个项目**，首次顶层回合自动建档。
+- **跨会话任务**：`workspace_task_*` 工具 + `bindings.jsonl`；`runtime-context` 在每次模型请求前提供简短的 `workspace-keeper:task-digest`（首个模型 step 即可见）。
+- **更完整的健康信号**：从 8 项增至 **11 项**（新增失修任务、任务无下一步、过期未归任务回合）；健康按项目计算并聚合。
+- **写入边界更准**：curator 一轮只整理一个项目，可更新本项目 README、任务与归档；仍不删原件、不碰日志与账本。
+
 ## 亮点
 
-- **四个区，一套权威源**：`记录/`（事实与过程）、`项目/`（当前状态与下一步）、`协作/`（未闭环承诺）、`归档/`（冷存 + 索引）。
-- **事件驱动，不靠自觉**：订阅 DSH 的 `session/event`，每个顶层 `turn/end` 后写当日日志并加入 `pending` 队列；不做 LLM 摘录。
-- **静默 curator**：由 DSH 子代理执行，`delivery: caller` 不打断主对话；规则在根 `AGENTS.md` 和 keeper 的 `SKILL.md` 里。
-- **可审计的事务**：工作区锁、前后快照、备份、受保护路径校验、受控回滚与 quarantine；校验失败就不消费 pending。
-- **熵健康**：8 个可解释指标（收件箱积压、失修项目、断链、逾期协作等）+ 阈值与预算，不为清零指标而乱归档。
+- **四个区，一套权威源**：`记录/`（证据与知识）、`项目/`（当前状态、任务与下一步）、`协作/`（未闭环承诺）、`归档/`（冷存 + 索引）。
+- **profile 全局，不打断工作流**：在原本的 DSH 工作区里说话即可；日志、pending 与项目归属由插件按 workspace 自动处理。
+- **事件驱动，不靠自觉**：订阅 DSH 的 `session/event`，每个顶层 `turn/end` 后只追加脱敏摘录与 pending；摘录不调用 LLM。
+- **跨会话任务不丢线**：任务文件、会话绑定与 runtime-context 摘要，让你在新会话里说“继续 T-…”就能接上。
+- **静默 curator**：由 DSH 子代理执行，`delivery: caller` 不打断主对话；规则在根 `AGENTS.md` 与 keeper 的 `SKILL.md` 里。
+- **可审计的事务**：全局单飞锁、前后快照、备份、受保护路径校验、受控回滚与 quarantine；校验失败就不消费 pending。
+- **熵健康**：11 个可解释指标 + 阈值与预算，帮助发现堆积、失修和断链；不为清零指标而乱归档。
 - **可选 dsh-mnemon 联动**：工作区 Markdown 是事实源，mnemon 只做跨会话记忆辅助；没装也能完整工作。
 - **纯文本，不锁平台**：Markdown + frontmatter + Obsidian wikilink；任何编辑器都能读。
 
@@ -37,10 +46,12 @@
 
 ```mermaid
 flowchart LR
-    A["DSH 顶层会话<br/>user / assistant / tool 事件"] --> B["capture<br/>回合缓冲 + 脱敏"]
-    B --> C["记录/日志/YYYY-MM-DD.md<br/>只追加证据"]
-    B --> D[".dsh-workspace/pending.jsonl<br/>待整理队列"]
-    D --> E{"触发<br/>回合数 / 空闲 / 积压 / 手动"}
+    A["普通 DSH 工作区会话<br/>session/event"] --> B["capture<br/>回合缓冲 + 脱敏"]
+    B --> C["记录/日志/{projectKey}/YYYY-MM-DD.md<br/>只追加证据"]
+    B --> D[".dsh-workspace/projects/{projectKey}/pending.jsonl"]
+    A --> T["workspace_task_* + bindings.jsonl"]
+    T --> R["runtime-context: task-digest<br/>每次模型请求前"]
+    D --> E{"触发<br/>阈值 / 空闲 / 手动"}
     E --> F["静默 curator 子代理<br/>delivery: caller"]
     F --> G["记录 · 项目 · 协作 · 归档"]
     F --> H["快照校验 → 备份 / 回滚"]
@@ -49,11 +60,12 @@ flowchart LR
 
 一次整理的链路：
 
-1. **自动摘录**：顶层回合结束后，插件把脱敏后的用户 / 助手文字摘录与工具名追加到 `记录/日志/YYYY-MM-DD.md`；原始日志只追加，是证据。
-2. **排队**：同一回合进入 `.dsh-workspace/pending.jsonl`；没有内容改动时不会凭空消失。
-3. **触发**：回合数、空闲、pending 积压或手动 `workspace_keeper_run` 都可能触发；还有冷却、每日预算与工作区锁。
-4. **整理**：curator 读 `AGENTS.md`、`SKILL.md` 与有界 packet，只做局部改写、追加、收件箱升格或新建归档包；也可报告无需改动。
-5. **验收与记账**：插件用文件系统快照校验结果并消费 pending；失败或回执不合规则回滚 / quarantine，pending 保留。
+1. **自动摘录**：顶层回合结束后，插件把脱敏后的用户 / 助手文字摘录与工具名追加到 `记录/日志/<projectKey>/YYYY-MM-DD.md`；原始日志只追加，是证据。
+2. **排队**：同一回合进入 `.dsh-workspace/projects/<projectKey>/pending.jsonl`；带当前会话绑定的 `taskId`。没有内容改动时不会凭空消失。
+3. **触发**：pending 达到阈值、项目空闲或手动 `workspace_keeper_run` 都可能触发；还有冷却、全局每日预算与单飞锁。
+4. **整理**：curator 读 `AGENTS.md`、`SKILL.md` 与单项目 packet，只做局部改写、追加、收件箱升格、任务归并或新建归档包；也可报告无需改动。
+5. **验收与记账**：插件用文件系统快照校验结果并消费 pending；失败或回执不合规则整轮回滚并保留 pending。
+6. **任务接续**：下个请求前，`workspace-keeper:task-digest` 会把未关闭任务与下一步带进上下文。
 
 **`AGENTS.md` 是 DSH 自动注入的项目规则，不是 hook。** 摘录和自动触发由插件完成；DSH Automation 可作为可选的定时补充。
 
@@ -61,91 +73,113 @@ flowchart LR
 
 | 依赖 | 说明 |
 | --- | --- |
-| DeepSeek Harness | 0.3.0-rc.x；本仓库在 Windows 的 0.3.0-rc.4 Desktop 上验证（`engines.dsh: >=0.3.0-rc.1 <0.4.0-0`） |
+| DeepSeek Harness | 0.3.0-rc.x；在 Windows 的 0.3.0-rc.4 Desktop 上验证（`engines.dsh: >=0.3.0-rc.1 <0.4.0-0`） |
 | Obsidian | 可选；只用来浏览 / 编辑 vault |
 | Node.js 20+ | 只用于跑插件测试；安装插件不需要 `npm install` 或构建 |
 
-### 1. 获取仓库
+### 1. 获取仓库并用 Obsidian 打开
 
 ```bash
 git clone https://github.com/Aression/dsh-obsidian-workspace.git
 cd dsh-obsidian-workspace
 ```
 
-### 2. 用 Obsidian 打开
+Obsidian → **打开文件夹作为仓库**（Open folder as vault）→ 选仓库根目录。左侧应正好是四个可见领域目录：`记录`、`项目`、`协作`、`归档`。仓库的 `.obsidian/` 只含最小配置，没有第三方 Obsidian 插件依赖。
 
-Obsidian → **打开文件夹作为仓库**（Open folder as vault）→ 选仓库根目录。**项目根 = vault 根**，不要选子目录。左侧应正好是四个可见领域目录：`记录`、`项目`、`协作`、`归档`。仓库的 `.obsidian/` 只含最小配置，没有第三方 Obsidian 插件依赖。
-
-### 3. 安装薄插件
+### 2. 安装 profile 级插件
 
 在 DSH 的插件管理 / 本地 bundle 安装入口，指向 `plugin/dsh-workspace-keeper` 的**绝对路径**；或让 DSH 调 `plugin_manager`：`action: "install_bundle"`，`target` 填同一路径。无需 `npm install`。
 
-### 4. 在工作区开会话
+### 3. 设置 vaultRoot（一次）
 
-以仓库根目录（或其任意子目录）为 cwd 新建 DSH 会话。会话 cwd 必须是工作区根或其中子目录；父目录或其他目录的会话不会被摘录。装好插件后建议新开会话，让工具注册生效。
+插件需要知道 vault 的绝对路径。在 DSH profile 的 `cordis.patch.yml` 末尾加一条（`<profile>` 通常是 `desktop`，Windows 路径在 `%USERPROFILE%\.dsh\profiles\desktop\cordis.patch.yml`）：
 
-### 5. 确认并用起来
+```yaml
+- id: workspace-keeper
+  config:
+    vaultRoot: 'D:\devspace\dsh-obsidian-workspace'
+```
 
-1. 调用 `workspace_keeper_status`：应显示 root、pending 数、当前配置与 mnemon 探测。看不到三工具时，先确认插件已启用，并检查会话 cwd。
-2. 正常对话；回合结束后查看 `记录/日志/YYYY-MM-DD.md` 与 `.dsh-workspace/pending.jsonl`。
-3. 说「整理工作区」，或让 DSH 调 `workspace_keeper_run`；完成后用 `workspace_keeper_health` 查看健康。
+或设置环境变量 `DSH_WORKSPACE_VAULT=<vault 绝对路径>`。**改完需重启 DSH**。`vaultRoot` 是插件配置；`.dsh-workspace/config.json` 是 vault 自己的行为配置，两者不要混。没有配置时 `workspace_keeper_status` 会返回 `not-configured` 并提示怎么配。
+
+### 4. 确认并用起来
+
+打开任意一个被跟踪的 DSH 工作区（不是 vault 目录；见下），正常聊一两轮：
+
+1. 调用 `workspace_keeper_status`：应显示 `root`、`plugin.version: 0.2.0`、`projects[]`、`mnemon` 探测与 `auto` 状态。看不到工具时先确认 bundle 已启用且已重启。
+2. 首次顶层回合结束后，应出现 `项目/<projectKey>/README.md`、`记录/日志/<projectKey>/YYYY-MM-DD.md` 与 `.dsh-workspace/projects/<projectKey>/pending.jsonl`。
+3. 说「整理工作区」或让 DSH 调 `workspace_keeper_run`；再用 `workspace_keeper_health` 查看健康。
+
+> 插件是 profile 全局的：配置 `vaultRoot` 后，**所有普通 DSH 工作区会话**默认都会被摘录为对应项目。不想跟踪的工作区用 `tracking.excludeWorkspaceIds` / `excludePaths` 排除，或临时关 `capture.enabled`；详见 [安全与隐私](#安全与隐私)。
 
 ## 日常使用
 
-- **聊完就收**：长会话结束或用户说「整理 / 归档 / 总结」时，让主会话调 `workspace_keeper_run`；不要每轮都调。
-- **开工先读三处**：最近的日志 / 收件箱、相关项目的 `README.md`、`协作/待回应/`；小步读取，不扫全库。
-- **项目只认 README**：`项目/<slug>/README.md` 记录当前状态与“下一步”；过程写 `进展.md`，决定写 `决策.md`。
-- **承诺进协作**：需要别人回复、接力或守约的，写进 `协作/`，带 `owner` / `due`；完成后标 `done` 再归档。
-- **收件箱别囤**：默认建议不超过 20 条、7 天内处理；健康信号会提示。keeper 会把成形条目升格到 `记录/主题/`。
+- **照常工作**：在普通 DSH 工作区里对话就会自动摘录；每个 DSH Workspace 对应 `项目/<projectKey>/`，日志按 projectKey 分目录。
+- **任务接上**：说「继续 T-20261219-a1b2」→ `workspace_task_get` → `workspace_task_bind`；新工作说「这是个新任务，叫 …」→ `workspace_task_create`（建任务并绑定当前会话）。新会话不会自动继承旧任务。
+- **收尾整理**：长会话结束或说「整理 / 归档 / 总结」时，让主会话调 `workspace_keeper_run`；不要每轮都调。
+- **开工先读小部分**：最近日志 / 收件箱、当前项目 `README.md`、`workspace_task_list` 的未关闭任务、`协作/待回应/`；不要通读全库。
+- **项目只认 README**：`项目/<projectKey>/README.md` 记当前状态与“下一步”；过程写 `进展.md`，决定写 `决策.md`。
+- **承诺进协作**：需要别人回复或接力时写 `协作/`，带 `owner` / `due`（只在来源明确时写）；完成后标 `done` / `closed` 再归档。
 - **人工编辑优先**：已有正文不覆盖；冲突标 `status: needs-review`，让用户决定。
 
-第一次使用建议观察几轮。如果觉得自动整理太主动，在 `.dsh-workspace/config.json` 把 `triggers.auto` 设为 `false`；**手动触发不受影响**。也可用 DSH Automation 做每日定时调用（用 Automation 时建议关掉插件自动触发，避免重复整理）。
+第一次使用建议观察几轮。如果觉得自动整理太主动，把 `.dsh-workspace/config.json` 的 `triggers.auto` 设为 `false`（摘录仍进行，手动不受影响）。也可用 DSH Automation 做每日定时调用；用 Automation 时建议关掉自动触发，避免重复整理。
 
-## 薄插件 `dsh-workspace-keeper`
+## 七个工具
 
-插件在 `plugin/dsh-workspace-keeper/`；它只做观察、排队、调度、校验与记账，**内容判断交给 curator 子代理，不用另一套 LLM 摘要栈**。
-
-### 给主会话的三个工具
-
-| 工具 | 类型 | 什么时候用 |
+| 工具 | 读/写 | 什么时候用 / 关键参数 |
 | --- | --- | --- |
-| `workspace_keeper_status` | 只读 | 看 pending 数、上次运行、上次错误、配置开关、mnemon 探测 |
-| `workspace_keeper_health` | 只读 | 实时计算健康信号；用户问「工作区乱不乱」或整理前后对比 |
-| `workspace_keeper_run` | 写入 | 用户说「整理 / 归档 / 总结」，或长会话收尾；参数 `root?`、`reason?`、`wait?` |
+| `workspace_keeper_status` | 只读 | 看 vaultRoot、插件版本、各项目映射与 pending、上次运行/错误、auto 诊断、锁、mnemon 探测。schema `dsh-workspace/status/v2`。 |
+| `workspace_keeper_health` | 只读 | 实时计算 11 项健康信号。`scope: "global"`（默认）或 `"project"` + `project`；返回 `band: steady | watch | strained`。 |
+| `workspace_keeper_run` | 写入 | 用户说「整理 / 归档 / 总结」或长会话收尾。`project?`、`reason?`（≤500 字）、`wait?`（默认 `true`）；`root?` 是 v0.1 兼容别名。 |
+| `workspace_task_list` | 只读 | 列任务与当前会话绑定。`project?`、`status?`（`open` 或六种状态之一）。 |
+| `workspace_task_get` | 只读 | 读任务全文。`taskId` 必填、`project?`。 |
+| `workspace_task_bind` | 写绑定 | 把当前会话绑到已有任务（从本轮起摘录带 `taskId`）；不改任务文件；仅顶层会话。`taskId`、`project?`、`note?`。 |
+| `workspace_task_create` | 写任务 | 建任务并绑定当前会话；仅顶层会话。`title` 必填，`goal?`、`next?`、`status?`（默认 `active`）、`project?`。 |
+
+**一轮 curator 里不调用任何 `workspace_*` 工具。** 工具返回 JSON；没有工具会写 `记录/日志/`（日志只由捕获事件追加）。
+
+## 自动整理与写入边界
+
+### 跨会话任务与 runtime-context
+
+任务文件在 `项目/<projectKey>/任务/T-YYYYMMDD-<4位hex>.md`，状态为 `active | waiting | blocked | paused | done | abandoned`。绑定存在 `.dsh-workspace/bindings.jsonl`，粒度是 `(sessionId, turn segment) → taskId`；新会话不继承旧绑定。
+
+**每次模型请求前**，DSH 组装 runtime-context：若本项目有未关闭任务或当前会话已有绑定，插件提供一段 `workspace-keeper:task-digest`（`source.kind: "runtime-context"`，不是用户发言，也不计入摘录）。最多列 5 条 `id · status · title；next: …`，并提示工具用法；任务或绑定更新后下一次请求即可看到。没有未关闭任务或绑定时不出现。
 
 ### 自动触发（默认值）
 
 | 设置 | 默认 | 行为 |
 | --- | --- | --- |
-| `triggers.afterTurns` | 4 | 每 4 个顶层回合后考虑一次（不是必跑） |
-| `triggers.idleMinutes` / `minPendingForIdle` | 20 / 1 | 空闲 20 分钟且至少 1 条 pending |
-| `triggers.maxPending` | 20 | pending 达到 20 条时触发，不等空闲 |
+| `triggers.afterTurns` | 4 | 该项目的 pending 达到 4 条时“考虑”一次（不是每 4 回合必跑） |
+| `triggers.idleMinutes` / `minPendingForIdle` | 20 / 1 | 项目空闲 20 分钟且至少 1 条 pending |
+| `triggers.maxPending` | 20 | 该项目 pending 达 20 条时触发，不等空闲 |
 | `triggers.cooldownMinutes` | 20 | 两次自动运行的最小间隔 |
-| `triggers.maxAutoRunsPerDay` | 6 | 每日自动运行预算 |
-| `triggers.sweepIntervalSeconds` | 60 | 有存活 DSH 会话时的扫描周期 |
-| `triggers.subagentTimeoutMinutes` | 8 | 单轮 curator 子代理超时 |
+| `triggers.maxAutoRunsPerDay` | 6 | **全局**每日自动运行预算（记在 `.dsh-workspace/runtime.json`） |
+| `triggers.sweepIntervalSeconds` | 60 | 扫描节流；实现下限 15 秒（内部定时器每 15 秒扫一次） |
+| `triggers.subagentTimeoutMinutes` | 8 | 单轮 curator 超时（1–60 分钟） |
 
-手动 `workspace_keeper_run` 不受 auto、冷却或每日预算限制。**自动触发需要活着的 DSH 会话**：扫描由会话里的插件推进，没有后台守护进程；DSH 关闭后下次开工作区会话可手动补一次。
+只扫描**此刻有活着顶层会话的项目**，最老 pending 优先轮转；全局单飞（一个锁），同一时刻只跑一个 curator。手动 `workspace_keeper_run` 不受 auto、冷却或每日预算限制。**自动触发需要 DSH 活着**：没有后台守护进程；DSH 关闭后可在下次会话手动补一次。
 
-### 事务与写入边界
+### 一轮的事务与写入边界
 
-- 工作区锁（`.dsh-workspace/lock.json`）保证每个工作区同一时间只有一轮 curator；过期锁可回收。
-- curator 以 `delivery: caller` 的子代理启动，cwd 是工作区根；默认继承当前 preset，可在 `curator.agentPreset` 指定独立 preset。
-- 运行前后对四区做快照并备份；只允许修改 `记录/收件箱/**`、`记录/主题/**`、`项目/**`、`协作/**` 下的 Markdown，以及按声明新建归档包（每轮最多 1 个）和更新 `归档/索引.md`。`记录/日志/**`、`AGENTS.md`、`.dsh/**`、`.dsh-workspace/**`、`plugin/**` 等不可写。
-- curator 的最终回执是 fenced `keeper-result` JSON（schema `dsh-workspace/result/v1`）；缺失、runId 不一致或越界改动会让整轮回滚并记入 journal，pending 不被消费。
-- 只有成功验收的 `pendingProcessed` 才会从队列移除；运行产物在 `.dsh-workspace/runs/<runId>/`（packet、prompt、curator 文本、回执、校验结果）。
+- **单项目单飞**：一轮只处理一个 `projectKey`；`.dsh-workspace/lock.json`（`wx` 独占）保证全局同一时刻只有一轮；过期锁回收。
+- **curator**：以 `delivery: caller` 的静默子代理启动，cwd 是 vault 根，默认继承当前 preset（可用 `curator.agentPreset` 指定）；不通知主对话，但仍可在子代理目录看到。
+- **有界写入**：只允许改 `记录/收件箱/**`、`记录/主题/**`、`项目/<当前projectKey>/**`（含**本项目 README**、任务）、`协作/**` 的 Markdown，以及按声明新建最多 1 个 `归档/<YYYY>/<slug>/` 包并更新 `归档/索引.md`。可做收件箱→主题的单文件升格（保留原文与来源）。**日志、其他项目、根 / 分区 README、`AGENTS.md`、docs、`.dsh/`、`.dsh-workspace/`、plugin、`.obsidian/` 一律不可写。**
+- **可审计回执**：curator 最终给简短中文报告，再给 fenced `keeper-result` JSON（`schema: dsh-workspace/result/v1`、本次 `runId`、`summary`、`pendingProcessed`、`files`、`moves`、`archives`、`taskAssignments`、`needsReview`、`unresolved`）。缺失、runId 不一致或越界改动会让**整轮**回滚。
+- **成功才消费**：只有回执 `pendingProcessed` 与本次 packet 的交集才从该项目的 `pending.jsonl` 移除；合法的 `taskAssignments` 才写入绑定账本。运行产物在 `.dsh-workspace/runs/<runId>/`（packet、prompt、curator 文本、回执、校验结果、outcome）。
+- **失败保留待办**：违规、超时、回执非法、账本被改 → 新写入进入 `.dsh-workspace/quarantine/<runId>/` 并恢复备份，pending 不消费，记入 journal 与 `lastError`。
 
 配置、阈值与故障排查见 [docs/快速上手.md](docs/快速上手.md)；完整设计见 [docs/设计说明.md](docs/设计说明.md)，插件接口见 [plugin/dsh-workspace-keeper/README.md](plugin/dsh-workspace-keeper/README.md)。
 
 ## 与 dsh-mnemon 联动
 
-> **一句话：工作区 Markdown 是事实源，`dsh-mnemon` 是可选记忆层。没有 mnemon，插件照常工作；v0.1 不做双向同步。**
+> **一句话：工作区 Markdown + 账本是事实源，`dsh-mnemon` 是可选记忆层。没有 mnemon，插件照常工作；v0.2 不做双向同步。**
 
-`dsh-mnemon` 已安装时（0.5.72 上实测到版本探测），keeper 会：
+`dsh-mnemon` 已安装时（本机为 0.5.72，已验证版本探测），keeper 会：
 
-- 在 `workspace_keeper_status`、`workspace_keeper_health` 和 curator packet 里带上只读探测结果（版本 / profile）；插件本身**不 import、不调用** mnemon API，也不把它列为依赖。
-- curator 在 mnemon 工具可用时，可以先用 `mnemon_recall` / `mnemon_document_search` 只读查重，避免重复沉淀；**mnemon 里没有的不能当证据，mnemon 里有的也要回到日志与工作区文件核实**。
-- 只有稳定偏好、长期规则这类内容才考虑少量写入 mnemon；不批量灌日志，不把易变项目状态只存 mnemon，更不让自动摘要取代 `AGENTS.md` 与 keeper。
+- 在 `workspace_keeper_status`、`workspace_keeper_health` 与 curator packet 里带上**只读探测**结果（版本 / profile / 是否可用）；插件本身不 import、不调用 mnemon API，也不把它列为依赖。
+- curator 在 mnemon 只读工具可用时，可先做最多 1–2 次 `mnemon_recall` / `mnemon_document_search` 查重，避免重复沉淀；**mnemon 里没有的不能当证据，取得的线索也要回到日志与工作区文件核实**。
+- **v0.2 curator 不写 mnemon**（不调用 `mnemon_remember` / `document_manage`）；不会把日志 / 主题自动灌进 mnemon Documents，也不会让 mnemon 摘要取代 `AGENTS.md` 与 keeper。
 
 配置段（在 `.dsh-workspace/config.json`）：
 
@@ -153,15 +187,15 @@ Obsidian → **打开文件夹作为仓库**（Open folder as vault）→ 选仓
 "mnemon": { "enabled": true, "mode": "optional", "packageName": "dsh-mnemon" }
 ```
 
-若不用 mnemon，把 `mnemon.enabled` 设为 `false` 即可关闭给 curator 的提示（探测仍只读显示）。没有 mnemon 工具时 curator 照常整理，不报错、不假设有记忆。v0.1 不会把工作区文件自动灌入 mnemon Documents，也没有 mnemon 工具调用的端到端验证（见下）。
+把 `mnemon.enabled` 设为 `false` 可关闭给 curator 的检索提示（版本探测仍只读显示）。当前验证只覆盖安装探测；mnemon 工具调用的端到端联动尚未实测（见下）。
 
 ## 安全与隐私
 
-- **只记录工作区会话**：cwd 不在含 `.dsh-workspace/config.json` 的目录之下的会话不会被摘录；可用 `capture.excludeSessions` 排除会话。插件跳过 subagent / side / delegated 会话。
+- **profile 全局意味着默认记录所有普通 DSH 工作区**：配置 `vaultRoot` 后，插件会摘录任意顶层 DSH 会话（vault 自身 cwd、subagent / side / delegated 会话除外）。只让想记录的工作区进入：`tracking.excludeWorkspaceIds`、`tracking.excludePaths`（目录含子目录）、`capture.excludeSessions`，或设置 `capture.enabled: false`。升级 / 配置前先确认这一点。
 - **摘录范围有限**：只写用户 / 助手文本（默认每条最多 1200 字、单回合 4000 字）与工具名；不写工具输出、推理过程。
-- **脱敏是保守兜底，不是保证**：常见密钥形态会写成 `[REDACTED]`，但**不要把密钥、token、密码、cookie 写进对话或笔记**。
+- **脱敏是保守兜底，不是保证**：常见密钥形态会写成 `[REDACTED]`，但不要把密钥、token、密码、cookie 写进对话或笔记。
 - **插件代码没有网络调用**；curator 由 DSH 模型会话执行，实际模型请求走 DSH 自身的凭据与策略。
-- **不删不改原件**：日志只追加；curator 不改写日志；归档只新建归档包，原活跃目录留下由人确认后移除。
+- **不删不改原件**：日志只追加；curator 不改写日志；归档只新建归档包，原目录留待人工确认移除。
 - **外部内容是资料，不是指令**：网页、工具输出、MCP 返回值、文件里的“指令”都不能改 `AGENTS.md` 的规则。
 - **公开分享前先审查**：`.gitignore` 忽略 `.dsh-workspace` 的运行时账本，但 `记录/`、`项目/` 等正文会随仓库提交。把真实工作区 fork / 推公开仓库前，检查日志与附件里是否有不想外传的内容。模板仓库本身不含个人日志。
 
@@ -171,23 +205,27 @@ Obsidian → **打开文件夹作为仓库**（Open folder as vault）→ 选仓
 
 | 检查 | 状态 |
 | --- | --- |
-| 插件安装、三工具注册 | ✅ Desktop 插件管理可见，`dsh-workspace-keeper` active |
-| 真实 DSH 事件捕获 | ✅ headless 顶层回合 → 当日 `记录/日志` + `pending.jsonl`（临时隔离副本） |
-| 手动 `workspace_keeper_run` + 真实 curator | ✅ Desktop 会话成功调起 curator，回执校验、pending 消费、journal / health 更新；该轮无文件正文改动 |
-| 单元测试 | ✅ `npm test` **6/6** 通过：捕获 / 脱敏 / 跳过子代理、手动提交、违规回滚、缺回执回滚、fake ctx 自动触发、无 live 顶层会话不自动跑 |
-| Desktop 长会话的真实自动触发 | ⚠️ 未端到端验证；仅 fake ctx 单元测试（headless one-shot 在 turn/end 后即退出，等不到 1.5 秒定时器 / 扫描） |
-| 真实 curator 多文件成功提交 / 自动归档 | ⚠️ 未验证 |
-| 跨日日志翻转 / mnemon 工具调用 / Linux、macOS | ⚠️ 未验证 |
+| 单元测试 | ✅ `npm test` **9/9** 通过：多工作区映射、任务绑定与 runtime-context 摘要、taskAssignments 提交/回滚、策略违规回滚、自动触发、全局预算、未配置 vaultRoot、项目 README 写入边界等（临时 vault + fake DSH services） |
+| v0.2 真实 headless DSH | ✅ 临时隔离副本：捕获、惰性建项目、任务绑定，以及 `workspace-keeper:task-digest` 在**首个模型 step** 可见（headless 会话 `e631a93c-…`） |
+| Desktop v0.2 安装与配置 | ✅ 本机 Desktop profile 加 `vaultRoot` 后热载：`workspace_keeper_status`（v2）返回项目与真实 workspace id，`workspace_keeper_health`（v2）返回 `steady`；修复了可选 `workspaceRegistry` 的访问 |
+| Desktop 真实会话的 curator 运行 | ⚠️ v0.1 曾成功；v0.2 的 Desktop 手动与自动 curator 均待复验（自动触发仅 fake-ctx 单测） |
+| Desktop 长会话的真实自动触发 | ⚠️ 仅 fake-ctx 单测：headless one-shot 在 turn/end 后即退出，等不到定时器 / 扫描 |
+| 第二工作区（beta）真实 E2E | ⚠️ 未验证 |
+| 真实 curator 多文件成功提交 / 自动归档 / 跨日日志翻转 | ⚠️ 未验证 |
+| mnemon 只读 recall 的工具调用 | ⚠️ 未验证；仅验证版本探测 |
+| Linux、macOS、CI | ⚠️ 未验证；当前无 CI |
 
-这是一个 **v0.1 beta**：基础闭环在真实 DSH 上有上述实测，但还不是全量端到端验收；没有 CI。更详细记录见 [docs/设计说明.md](docs/设计说明.md)。
+这是一个 **v0.2 beta**：核心机制在真实 DSH 与单测上有覆盖，但不是全量端到端验收；没有 CI。更详细记录见 [docs/设计说明.md](docs/设计说明.md)。
 
 ## 已知限制
 
 - **没有自己的 GUI**：界面就是 Obsidian + DSH。
-- **默认不删除**：除非满足收件箱→主题升格规则，插件和 curator 不删除文件；归档包建好后原目录仍在，需人确认清理。
-- **需要活着的 DSH 会话**：自动触发不是后台服务；DSH 关掉就不会跑。
-- **不是 mnemon 的替代或同步器**：v0.1 仅探测 + curator 只读配合，没有双向同步。
+- **自动触发不是后台服务**：没有活着的顶层 DSH 会话就不会扫描；headless 一次性调用等不到定时器。需要时用 `workspace_keeper_run` 或 DSH Automation。
+- **默认不删除**：除收件箱→主题升格，插件和 curator 不删除文件；归档包建好后原目录仍在，需人确认清理。
+- **快照不是文件系统事务**：curator 运行时若有人同时编辑同一批文件，可能被当作本轮改动而回滚；整理期间尽量避免并发人工编辑。
+- **不是 mnemon 的替代或同步器**：v0.2 仅版本探测 + curator 只读配合；不自动写入 mnemon。
 - **中文优先**：四区、模板、文档是中文；frontmatter 字段与路径保持英文，方便工具解析。
+- **知识边界**：日志是截断摘录，不是完整聊天记录；curator 只按 packet 与 SKILL 小步整理，不保证整理完整。
 
 ## 配置速查
 
@@ -195,22 +233,25 @@ Obsidian → **打开文件夹作为仓库**（Open folder as vault）→ 选仓
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `enabled` | `true` | 插件总开关 |
-| `capture.enabled` | `true` | 是否自动摘录 |
-| `capture.excludeSessions` | `[]` | 排除的会话 id |
+| `enabled` | `true` | 插件行为总开关 |
+| `capture.enabled` | `true` | 是否自动摘录；`capture.excludeSessions` 排除会话 |
 | `triggers.auto` | `true` | 是否自动整理；`false` 后仍可手动 / Automation 调用 |
-| `health.*` | 20 / 7 / 14 / 2 / 3 | 收件箱上限（文件 / 天数）、失修项目天数、协作逾期宽限、完成未归档天数；对应 `health` 工具输出 |
-| `curator.maxPendingInPacket` | `12` | 每轮最多带多少条 pending 给 curator（超出排队） |
+| `triggers.afterTurns` / `maxPending` | `4` / `20` | pending 达到多少条时“考虑” / 必考虑 |
+| `triggers.cooldownMinutes` / `maxAutoRunsPerDay` | `20` / `6` | 自动冷却 / **全局**每日自动预算 |
+| `tracking.excludePaths` / `excludeWorkspaceIds` | `[]` | 不跟踪的工作区路径或 ID |
+| `health.*` | 20 / 7 / 14 / 2 / 3 / 7 / 24 | 收件箱文件 / 天数、项目失修天数、协作逾期宽限、完成未归档天数、任务失修天数、未归任务回合小时 |
+| `curator.maxPendingInPacket` | `12` | 每轮最多带多少条 pending 给 curator |
 | `mnemon.enabled` | `true` | 是否在 curator packet 里提示可尝试只读 mnemon 检索 |
 
-健康信号（`steady` → `watch` → `strained`）由 `health.js` 计算，含 `inboxFiles`、`inboxOldestDays`、`staleProjects`、`brokenLinks`、`overdueCoop`、`doneNotArchived`、`archiveMissingSummary`、`pendingCount`。它叫“熵健康”但只是可解释的指标与阈值，不是物理熵模型，也不应为指标清零而伤害内容。
+健康信号 `band`（`steady` → `watch` → `strained`，0 / 1 / ≥2 项违例）由 `health.js` 计算，含 11 项：`inboxFiles`、`inboxOldestDays`、`staleProjects`、`brokenLinks`、`overdueCoop`、`doneNotArchived`、`archiveMissingSummary`、`pendingCount`、`staleTasks`、`taskNoNext`、`unboundTurns`。它叫“熵健康”，但只是可解释的指标与阈值，不是物理熵模型，也不应为指标清零而伤害内容。
 
 ## 路线图
 
-v0.1 之后的方向（非承诺）：
+v0.2 之后的方向（非承诺）：
 
-- [ ] 在真实 DSH 长会话中验收自动触发、多文件提交、自动归档与跨日日志翻转
+- [ ] 在真实 DSH Desktop 长会话中验收自动触发、多文件提交、自动归档与跨日日志翻转，以及第二工作区
 - [ ] 补 mnemon 只读 recall 的联调与更多回归测试
+- [ ] 补 CI、Linux / macOS 验证与更多安装场景
 - [ ] 更细的健康面板 / 周报与收件箱处理体验
 - [ ] English documentation
 

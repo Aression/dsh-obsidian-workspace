@@ -1,5 +1,8 @@
-# Local DSH bundle: one host-only plugin. Workspace settings live in
-# <workspace>/.dsh-workspace/config.json, not in this profile patch.
+# Local DSH bundle: one host-only plugin. vaultRoot is deployment-specific:
+# override this row in the profile's cordis.patch.yml with
+#   config: { vaultRoot: <absolute path to the Obsidian vault> }
+# (or set DSH_WORKSPACE_VAULT). Vault settings live in
+# <vault>/.dsh-workspace/config.json.
 - insert:
     - id: workspace-keeper
       name: dsh-workspace-keeper

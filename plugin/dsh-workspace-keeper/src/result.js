@@ -26,7 +26,7 @@ function scoreCandidate(obj) {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return -1;
   if (obj.schema === RESULT_SCHEMA) return 10;
   let score = 0;
-  for (const k of ['pendingProcessed', 'files', 'moves', 'archives', 'needsReview', 'unresolved']) {
+  for (const k of ['pendingProcessed', 'files', 'moves', 'archives', 'needsReview', 'unresolved', 'taskAssignments']) {
     if (Object.prototype.hasOwnProperty.call(obj, k)) score += 1;
   }
   return score;
@@ -108,12 +108,23 @@ export function normalizeKeeperResult(raw, { runId, packetIds = [] } = {}) {
     archives.push({ path, note: String(item?.note ?? '').slice(0, 500) });
   }
 
+  const taskAssignments = [];
+  if (raw.taskAssignments !== undefined && raw.taskAssignments !== null && !Array.isArray(raw.taskAssignments)) errors.push('taskAssignments 必须是数组');
+  for (const item of (Array.isArray(raw.taskAssignments) ? raw.taskAssignments : []).slice(0, 50)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) { errors.push('taskAssignments 含非对象项'); continue; }
+    const taskId = typeof item.taskId === 'string' ? item.taskId.trim().slice(0, 80) : '';
+    if (!taskId) { errors.push('taskAssignments 缺 taskId'); continue; }
+    if (!Array.isArray(item.pendingIds)) { errors.push('taskAssignments.pendingIds 必须是数组：' + taskId); continue; }
+    const pendingIds = [...new Set(item.pendingIds.filter((x) => typeof x === 'string'))];
+    taskAssignments.push({ taskId, pendingIds, note: String(item.note ?? '').slice(0, 500) });
+  }
+
   const needsReview = strList(raw.needsReview, errors, 'needsReview', { max: 30, maxLen: 1000 });
   const unresolved = strList(raw.unresolved, errors, 'unresolved', { max: 30, maxLen: 1000 });
   if (!Array.isArray(raw.pendingProcessed)) warnings.push('pendingProcessed 缺失或不是数组，按空数组处理（不消费 pending）');
   if (!Array.isArray(raw.moves)) warnings.push('moves 缺失或不是数组，按空数组处理');
   if (!Array.isArray(raw.archives)) warnings.push('archives 缺失或不是数组，按空数组处理');
 
-  const result = { schema: RESULT_SCHEMA, runId, summary, pendingProcessed, files, moves, archives, needsReview, unresolved };
+  const result = { schema: RESULT_SCHEMA, runId, summary, pendingProcessed, files, moves, archives, taskAssignments, needsReview, unresolved };
   return { ok: errors.length === 0, errors, warnings, result };
 }

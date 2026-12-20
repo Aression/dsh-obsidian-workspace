@@ -6,7 +6,7 @@
 
 | 来源 | 什么时候可归档 | 归档包位置 |
 | --- | --- | --- |
-| `项目/<slug>/` | `status: done`，且超过 `archiveMaxUnfiledDays`（默认 3 天）仍在 项目/ → `doneNotArchived` 提醒 | `归档/YYYY/<slug>/` |
+| `项目/<projectKey>/` | `status: done`，且超过 `archiveMaxUnfiledDays`（默认 3 天）仍在 项目/ → `doneNotArchived` 提醒 | `归档/YYYY/<slug>/` |
 | `协作/<子目录>/<file>.md` | `status: done` 或 `closed`，并已确认无需再跟 | `归档/YYYY/<slug>/` |
 | `记录/主题/<主题>.md` | 过期或被新主题取代，并已确认不再引用 | `归档/YYYY/<slug>/` |
 | 人工材料 | 用户指定要冷存的文件 / 目录 | `归档/YYYY/<slug>/` |
@@ -28,7 +28,7 @@
 - `type: archive`、`status: archived`、`archived_at: YYYY-MM-DD`
 - `summary`：一句话说明归档包是什么
 - `source`：相对 wikilink，指向包内的原件副本（`快照/` 里的主文件）
-- `original_path`：原位置，相对工作区根，例如 `项目/<slug>/` 或 `协作/待回应/<file>.md`
+- `original_path`：原位置，相对工作区根，例如 `项目/<projectKey>/` 或 `协作/待回应/<file>.md`
 - `created` / `updated`：原创建日期 / 归档时更新日期
 
 正文写：类型、原位置、归档日期、触发原因、归档说明、包内文件清单、恢复提示。
@@ -38,7 +38,7 @@
 - **保留原始材料，不删除**：`快照/` 是原件的完整副本，不是改写或摘要；不要往快照里“润色”。
 - **归档条目用 `status: archived`**（写在归档说明里）。不要把原活跃项目的 `status` 改成 `archived` 还留在 `项目/`：那样会绕过 `doneNotArchived` 提醒，也不符合项目 `status` 的三值约定（`active|paused|done`）。
 - **需要用户 / keeper 确认**：归档只由 keeper 流程或用户明确确认发起；不自动归档活跃项目；主题是否过期拿不准时先问用户。
-- **v0.1 keeper 不删除原目录 / 原文件**：它只写归档包与索引。原位置是否移除由用户确认；确认后由用户（或按用户明确指示的主会话）移除。索引「原位置状态」记 `待确认移除` / `已移除` / `已恢复`。
+- **keeper 不删除原目录 / 原文件**：它只写归档包与索引。原位置是否移除由用户确认；确认后由用户（或按用户明确指示的主会话）移除。索引「原位置状态」记 `待确认移除` / `已移除` / `已恢复`。
 - **取消归档要写原因**：在归档说明追加 `## 取消归档`（日期、原因、去向），把 `status: archived` 改为 `status: restored`，再按原位置恢复；归档记录留在归档里，不删历史。
 - 每次归档后更新 [索引.md](索引.md)（keeper 维护）：一行一个归档包。
 - 归档包建好后不要移动 / 重命名 `归档说明.md`；索引里的 wikilink 指向它。

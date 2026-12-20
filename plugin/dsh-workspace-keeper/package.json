@@ -1,7 +1,7 @@
 {
   "name": "dsh-workspace-keeper",
-  "version": "0.1.0",
-  "description": "Thin DSH plugin for the four-zone Obsidian personal workspace: turn excerpts, health signals and a silent curator subagent.",
+  "version": "0.2.0",
+  "description": "Profile-global DSH keeper for an Obsidian vault: auto-captured logs for every workspace, cross-session tasks, health signals and a silent curator.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -43,6 +43,8 @@
     "dsh-plugin",
     "obsidian",
     "workspace",
-    "archive"
+    "archive",
+    "task-tracking",
+    "second-brain"
   ]
 }

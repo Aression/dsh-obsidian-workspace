@@ -1,14 +1,15 @@
 ---
 # type 固定为 record（收件箱条目与主题笔记共用本模板）
 type: record
-# status：inbox 待整理 | active 已沉淀为主题 | needs-review 有歧义，待人工确认
+# status：inbox 待整理（收件箱）| active 已沉淀为主题 | needs-review 有歧义，待人工确认
 status: inbox
 created: <YYYY-MM-DD>
 updated: <YYYY-MM-DD>
 # summary：一句话说明这条记录是什么，不要留空
 summary: <一句话说明这条记录是什么>
 # source：必填，相对 wikilink 指到证据；多个来源写成 YAML 列表（每行  - "[[...]]"）
-source: "[[记录/日志/<YYYY-MM-DD>#HH:MM · turn <N>]]"
+# 日志在 记录/日志/<projectKey>/YYYY-MM-DD.md；小节标题以 pending.link 为准（含 sess- 短标签）
+source: "[[记录/日志/<projectKey>/<YYYY-MM-DD>#HH:MM · turn <N> · sess-<8位>]]"
 ---
 
 # <标题>

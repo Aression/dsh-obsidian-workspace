@@ -5,7 +5,7 @@
  */
 import { diffSnapshots } from './snapshot.js';
 
-const SIMPLE_PREFIXES = ['记录/收件箱/', '记录/主题/', '项目/', '协作/'];
+const SHARED_PREFIXES = ['记录/收件箱/', '记录/主题/', '协作/'];
 const PROTECTED_READMES = new Set([
   '记录/README.md', '项目/README.md', '协作/README.md', '归档/README.md',
   '记录/收件箱/README.md', '记录/主题/README.md', '记录/日志/README.md', '记录/附件/README.md',
@@ -15,9 +15,12 @@ function hiddenSegment(p) { return p.split('/').some((s) => s.startsWith('.')); 
 function isMarkdown(p) { return /^[^/]+\.md$/i.test(p.split('/').pop() || ''); }
 
 /** A regular content write inside one of the four writable human areas. */
-export function classifySimpleWrite(rel) {
+export function classifySimpleWrite(rel, projectKey = null) {
   if (!rel || hiddenSegment(rel) || PROTECTED_READMES.has(rel)) return null;
-  for (const prefix of SIMPLE_PREFIXES) {
+  // The current project's README is its dashboard and may be updated by the curator.
+  // Parent/other-project READMEs (e.g. 项目/README.md) remain protected above.
+  const prefixes = [...SHARED_PREFIXES, '项目/' + (projectKey ? projectKey + '/' : '')];
+  for (const prefix of prefixes) {
     if (rel.startsWith(prefix)) return isMarkdown(rel) ? prefix.replace(/\/$/, '') : null;
   }
   return null;
@@ -27,7 +30,7 @@ export function isArchiveDeclaration(path) {
   return /^归档\/\d{4}\/[^/]+$/.test(path);
 }
 
-export function validateWorkspaceChanges({ before, after, result, packetIds = [] }) {
+export function validateWorkspaceChanges({ before, after, result, packetIds = [], projectKey = null }) {
   const diff = diffSnapshots(before, after);
   const violations = [];
   const warnings = [];
@@ -54,12 +57,12 @@ export function validateWorkspaceChanges({ before, after, result, packetIds = []
 
   // 2. Added/modified files must be in a writable human area, or be an archive addition.
   for (const rel of diff.modified) {
-    if (classifySimpleWrite(rel)) continue;
+    if (classifySimpleWrite(rel, projectKey)) continue;
     if (rel === '归档/索引.md') continue;
     push('readonly-write', '修改了只读或受保护路径；curator 的写入被回滚', { path: rel, change: 'modified' });
   }
   for (const rel of diff.added) {
-    if (classifySimpleWrite(rel)) continue;
+    if (classifySimpleWrite(rel, projectKey)) continue;
     if (rel.startsWith('归档/')) continue; // checked against archive declarations below
     push('readonly-write', '新建了可写范围之外 / 非 Markdown 的文件；curator 的写入被回滚', { path: rel, change: 'added' });
   }

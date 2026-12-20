@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { listFiles, localDay, parseFrontmatter, toPosix } from './util.js';
 import { isContentMarkdown, pendingSummary } from './workspace.js';
+import { listTasks, TASK_CLOSED } from './projects.js';
 
 const CLOSED = new Set(['done', 'closed', 'completed', 'archived', '已关闭', '已完成']);
 const DONE = new Set(['done', 'completed', 'archived', 'closed']);
@@ -33,12 +34,16 @@ function projectScan(paths, config, nowMs) {
   const stale = [];
   const doneNotArchived = [];
   let dirs = [];
-  try {
-    dirs = fs.readdirSync(paths.projectDir, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.') && entry.name !== '模板')
-      .map((entry) => entry.name)
-      .sort();
-  } catch { /* no project directory yet */ }
+  if (paths.projectKey) {
+    dirs = [paths.projectKey];
+  } else {
+    try {
+      dirs = fs.readdirSync(paths.projectDir, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.') && entry.name !== '模板')
+        .map((entry) => entry.name)
+        .sort();
+    } catch { /* no project directory yet */ }
+  }
   for (const name of dirs) {
     const readme = path.join(paths.projectDir, name, 'README.md');
     if (!fs.existsSync(readme)) continue;
@@ -145,6 +150,34 @@ function brokenLinksScan(paths) {
   return broken;
 }
 
+function taskScan(paths, config, pending, nowMs) {
+  if (!paths.projectKey) return { stale: [], noNext: [], unbound: [] };
+  let tasks = [];
+  try { tasks = listTasks(paths, paths.projectKey); } catch { tasks = []; }
+  const stale = [];
+  const noNext = [];
+  const staleMs = (config.health.staleTaskDays ?? 7) * 86400000;
+  const unboundMs = (config.health.unboundTurnHours ?? 24) * 3600000;
+  for (const t of tasks) {
+    if (TASK_CLOSED.has(t.status)) continue;
+    if (['active', 'waiting', 'blocked'].includes(t.status) && nowMs - t.updatedMs > staleMs) {
+      stale.push({ id: t.id, title: t.title, status: t.status, ageDays: Math.round(((nowMs - t.updatedMs) / 86400000) * 10) / 10 });
+    }
+    if (['active', 'waiting'].includes(t.status) && !String(t.next ?? '').trim()) {
+      noNext.push({ id: t.id, title: t.title, status: t.status });
+    }
+  }
+  const unbound = [];
+  for (const p of pending || []) {
+    if (p && p.taskId) continue;
+    const t = Number(p?.atMs) || Date.parse(String(p?.at ?? ''));
+    if (Number.isFinite(t) && nowMs - t > unboundMs) {
+      unbound.push({ id: p.id, sessionId: p.sessionId ?? null, at: p.at ?? null, ageHours: Math.round(((nowMs - t) / 3600000) * 10) / 10, link: p.link ?? null });
+    }
+  }
+  return { stale, noNext, unbound };
+}
+
 /**
  * Compute a read-only snapshot. Pass pending items to avoid reading the queue twice.
  * @returns a plain JSON value suitable for health.json / tool output.
@@ -161,6 +194,7 @@ export function computeHealth(paths, config, pending = [], now = new Date()) {
   }
   const inboxOldestDays = oldestMs ? (nowMs - oldestMs) / 86400000 : 0;
   const projects = projectScan(paths, config, nowMs);
+  const tasks = taskScan(paths, config, pending, nowMs);
   const overdueCoop = coopScan(paths, config, nowMs);
   const archiveMissingSummary = archiveScan(paths);
   const brokenLinks = brokenLinksScan(paths);
@@ -175,6 +209,9 @@ export function computeHealth(paths, config, pending = [], now = new Date()) {
     doneNotArchived: projects.doneNotArchived.length,
     archiveMissingSummary: archiveMissingSummary.length,
     pendingCount: ps.count,
+    staleTasks: tasks.stale.length,
+    taskNoNext: tasks.noNext.length,
+    unboundTurns: tasks.unbound.length,
   };
   const limits = {
     inboxFiles: config.health.inboxMaxFiles,
@@ -185,6 +222,9 @@ export function computeHealth(paths, config, pending = [], now = new Date()) {
     doneNotArchived: 0,
     archiveMissingSummary: 0,
     pendingCount: config.triggers.maxPending,
+    staleTasks: 0,
+    taskNoNext: 0,
+    unboundTurns: 0,
   };
   const notes = {
     inboxFiles: '记录/收件箱 中待整理的 Markdown 文件数（不含 README）',
@@ -195,6 +235,9 @@ export function computeHealth(paths, config, pending = [], now = new Date()) {
     doneNotArchived: '项目 status=done 且超过 archiveMaxUnfiledDays 仍在 项目/ 的项目数',
     archiveMissingSummary: '归档中缺少 summary 或 archived_at 的 Markdown 笔记数',
     pendingCount: '等待 curator 消化的自动回合摘录数',
+    staleTasks: '未关闭任务中 status 为 active/waiting/blocked 且 updated 超过 staleTaskDays 的数量',
+    taskNoNext: 'status 为 active/waiting 且 next 为空的任务数',
+    unboundTurns: '超过 unboundTurnHours 仍无 taskId 归属的 pending 回合数',
   };
   const violations = [];
   for (const key of Object.keys(metrics)) {
@@ -205,10 +248,11 @@ export function computeHealth(paths, config, pending = [], now = new Date()) {
   const band = violations.length === 0 ? 'steady' : violations.length === 1 ? 'watch' : 'strained';
 
   return {
-    schema: 'dsh-workspace/health/v1',
+    schema: 'dsh-workspace/health/v2',
     computedAt: now.toISOString(),
     localDay: localDay(now),
     root: paths.root,
+    projectKey: paths.projectKey ?? null,
     band,
     violationCount: violations.length,
     metrics,
@@ -218,6 +262,9 @@ export function computeHealth(paths, config, pending = [], now = new Date()) {
     details: {
       staleProjects: projects.stale,
       doneNotArchived: projects.doneNotArchived,
+      staleTasks: tasks.stale,
+      taskNoNext: tasks.noNext,
+      unboundTurns: tasks.unbound,
       overdueCoop,
       archiveMissingSummary,
       brokenLinks: brokenLinks.slice(0, 25),

@@ -5,8 +5,8 @@ status: open
 created: <YYYY-MM-DD>
 updated: <YYYY-MM-DD>
 summary: <一句话：需要谁回应 / 接力什么>
-# source：必填，相对 wikilink；也可指向项目文件，如 "[[项目/<slug>/README]]"
-source: "[[记录/日志/<YYYY-MM-DD>#HH:MM · turn <N>]]"
+# source：必填，相对 wikilink；也可指向项目文件，如 "[[项目/<projectKey>/README]]"
+source: "[[记录/日志/<projectKey>/<YYYY-MM-DD>#HH:MM · turn <N> · sess-<8位>]]"
 # due：可选。没有截止日就删掉下面这一行
 due: <YYYY-MM-DD>
 # owner：可选。没有负责人 / 对方就删掉下面这一行

@@ -17,6 +17,10 @@ export function workspacePaths(root) {
     root: abs,
     stateDir,
     configFile: path.join(stateDir, 'config.json'),
+    registryFile: path.join(stateDir, 'registry.json'),
+    bindingsFile: path.join(stateDir, 'bindings.jsonl'),
+    runtimeFile: path.join(stateDir, 'runtime.json'),
+    projectsStateDir: path.join(stateDir, 'projects'),
     stateFile: path.join(stateDir, 'state.json'),
     pendingFile: path.join(stateDir, 'pending.jsonl'),
     healthFile: path.join(stateDir, 'health.json'),
@@ -36,6 +40,7 @@ export function workspacePaths(root) {
     agentsFile: path.join(abs, 'AGENTS.md'),
     skillFile: path.join(abs, '.dsh', 'skills', 'workspace-keeper', 'SKILL.md'),
     archiveIndex: path.join(abs, '归档', '索引.md'),
+    projectTemplatesDir: path.join(stateDir, 'templates'),
   };
 }
 

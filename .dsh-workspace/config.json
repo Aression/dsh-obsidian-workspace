@@ -26,7 +26,13 @@
     "inboxMaxAgeDays": 7,
     "staleProjectDays": 14,
     "coopOverdueGraceDays": 2,
-    "archiveMaxUnfiledDays": 3
+    "archiveMaxUnfiledDays": 3,
+    "staleTaskDays": 7,
+    "unboundTurnHours": 24
+  },
+  "tracking": {
+    "excludePaths": [],
+    "excludeWorkspaceIds": []
   },
   "curator": {
     "maxPendingInPacket": 12

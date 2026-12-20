@@ -11,7 +11,7 @@ function write(root, rel, text) {
 }
 
 /** Create a small, deterministic four-zone workspace in the OS temp directory. */
-export function makeVault({ triggers = {}, capture = {}, health = {}, title = 'Keeper 测试工作区' } = {}) {
+export function makeVault({ triggers = {}, capture = {}, health = {}, tracking = {}, title = 'Keeper 测试工作区' } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-workspace-keeper-test-'));
   for (const rel of ['记录/收件箱', '记录/日志', '记录/主题', '记录/附件', '项目', '协作/待回应', '协作/交接', '协作/约定', '归档', '.dsh/skills/workspace-keeper', '.dsh-workspace/templates']) {
     fs.mkdirSync(path.join(root, ...rel.split('/')), { recursive: true });
@@ -23,6 +23,7 @@ export function makeVault({ triggers = {}, capture = {}, health = {}, title = 'K
     triggers: { auto: false, ...triggers },
     capture,
     health,
+    tracking,
     mnemon: { enabled: true, mode: 'optional', packageName: 'dsh-mnemon' },
   }, null, 2));
   write(root, 'AGENTS.md', '# 测试工作区宪法\n\n这是一份只用于自动测试的规则文本。不得读取真实密钥。\n');
@@ -56,10 +57,17 @@ export function makeVault({ triggers = {}, capture = {}, health = {}, title = 'K
   return { root, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
 
+/** A separate DSH workspace directory (not the vault). It is what the user actually works in. */
+export function makeWorkspace() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-workspace-keeper-ws-'));
+  return { root, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
+}
+
 /** A fake DSH plugin context: just enough of tools/agents/subagents/events to exercise index.js. */
-export function makeContext({ agents = [], subagents = null } = {}) {
+export function makeContext({ agents = [], subagents = null, workspaces = [] } = {}) {
   const toolMap = new Map();
   const eventHandlers = new Map();
+  const promptContexts = new Map();
   let effectDisposer = null;
   const ctx = {
     logger: { warn: () => {}, info: () => {} },
@@ -68,6 +76,13 @@ export function makeContext({ agents = [], subagents = null } = {}) {
         if (toolMap.has(definition.name)) throw new Error('duplicate tool ' + definition.name);
         toolMap.set(definition.name, definition);
         return () => toolMap.delete(definition.name);
+      },
+    },
+    systemPrompt: {
+      context(definition) {
+        if (promptContexts.has(definition.name)) throw new Error('duplicate prompt context ' + definition.name);
+        promptContexts.set(definition.name, definition);
+        return () => promptContexts.delete(definition.name);
       },
     },
     on(type, handler) {
@@ -79,17 +94,29 @@ export function makeContext({ agents = [], subagents = null } = {}) {
       effectDisposer = fn();
       return () => { try { effectDisposer?.(); } catch {} };
     },
+    workspaceRegistry: {
+      list: () => workspaces.slice(),
+      resolveByPath: async (p) => workspaces.find((w) => w.path === p) || null,
+    },
     get(name) {
       if (name === 'agents') return {
         list: () => agents.slice(),
         get: (id) => agents.find((agent) => agent.session?.header?.id === id),
       };
       if (name === 'subagents') return subagents;
+      if (name === 'workspaceRegistry') return ctx.workspaceRegistry;
       return undefined;
     },
   };
   return {
-    ctx, toolMap, agentList: agents,
+    ctx, toolMap, agentList: agents, promptContexts,
+    /** Evaluate registered runtime-context providers as a pre-request assembly would. */
+    contextText(session) {
+      return [...promptContexts.values()].map((definition) => {
+        try { return typeof definition.text === 'function' ? definition.text({ session }) : definition.text; }
+        catch (error) { return 'CONTEXT_ERROR:' + String(error); }
+      }).filter((text) => typeof text === 'string' && text.trim()).join('\n');
+    },
     emit(type, ...args) {
       for (const handler of eventHandlers.get(type) || []) handler(...args);
     },
@@ -98,16 +125,19 @@ export function makeContext({ agents = [], subagents = null } = {}) {
 }
 
 export function makeAgent(root, id = 'sess-top') {
+  const injected = [];
   return {
     id,
+    injected,
+    inject(message) { injected.push(message); },
     session: {
       header: { id, cwd: root, createdAt: new Date().toISOString() },
     },
   };
 }
 
-export function sendTurn(h, root, turn, { user, assistant, tools = ['read'], sessionId = 'sess-top' } = {}) {
-  const session = { header: { id: sessionId, cwd: root } };
+export function sendTurn(h, root, turn, { user, assistant, tools = ['read'], sessionId = 'sess-top', header = {} } = {}) {
+  const session = { header: { id: sessionId, cwd: root, ...header } };
   h.emit('session/event', session, { type: 'turn/start', data: { turn } });
   h.emit('session/event', session, {
     type: 'user/message',
@@ -192,6 +222,7 @@ export function receiptFor(runId, packet, extra = {}) {
     archives: extra.archives ?? [],
     needsReview: extra.needsReview ?? [],
     unresolved: extra.unresolved ?? [],
+    taskAssignments: extra.taskAssignments ?? [],
   };
 }
 

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "工作区值守",
-    "description": "为四区 Obsidian 个人工作区提供静默回合摘录、健康信号与整理员子代理。"
+    "description": "DSH 全局值守：为每个 DSH 工作区自动摘录到 Obsidian 四区工作区，提供跨 Session 任务、健康信号与静默整理员子代理。"
   }
 }

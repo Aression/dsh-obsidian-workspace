@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { appendJsonLine, ensureDir, localDay, localTime, nowIso, redactSecrets, truncate } from './util.js';
+import { appendJsonLine, ensureDir, localDay, localTime, nowIso, redactSecrets, toPosix, truncate } from './util.js';
 
 export const CAPTURE_SCHEMA = 'dsh-workspace/pending/v1';
 
@@ -135,7 +135,8 @@ export function finalizeTurn(store, sessionId, data, config, now = new Date()) {
 }
 
 function sectionText(capture) {
-  const lines = ['### ' + capture.localTime + ' · turn ' + (capture.turn ?? 0)];
+  const anchor = capture.anchor || (capture.localTime + ' · turn ' + (capture.turn ?? 0));
+  const lines = ['### ' + anchor];
   lines.push('**用户** ' + (capture.excerpt.user || '（本回合无直接用户输入）'));
   lines.push('**助手** ' + (capture.excerpt.assistant || '（本回合没有助手文本）'));
   if (capture.excerpt.tools.length) lines.push('**工具** ' + capture.excerpt.tools.join(', '));
@@ -155,10 +156,17 @@ function logHeader(day) {
  * Persist one finalized capture: append the daily log section and pending item.
  * Never rewrites an existing log. Returns the pending object written.
  */
-export function writeCapture(paths, config, sessionId, capture, now = new Date()) {
-  const anchor = capture.localTime + ' · turn ' + (capture.turn ?? 0);
-  const logFileRel = '记录/日志/' + capture.localDay + '.md';
+export function sessionTagOf(sessionId) {
+  const raw = String(sessionId ?? '').replace(/^session[-_]/, '').replace(/[^A-Za-z0-9]/g, '');
+  return 'sess-' + (raw.slice(0, 8) || 'unknown');
+}
+
+export function writeCapture(paths, config, sessionId, capture, now = new Date(), extra = {}) {
+  const sessionTag = sessionTagOf(sessionId);
+  const anchor = capture.localTime + ' · turn ' + (capture.turn ?? 0) + ' · ' + sessionTag;
+  capture.anchor = anchor;
   const logFile = path.join(paths.logDir, capture.localDay + '.md');
+  const logFileRel = toPosix(path.relative(paths.root, logFile));
   const dailyLog = config?.capture?.dailyLog !== false;
   if (dailyLog) {
     ensureDir(paths.logDir);
@@ -166,6 +174,7 @@ export function writeCapture(paths, config, sessionId, capture, now = new Date()
     if (fresh) fs.writeFileSync(logFile, logHeader(capture.localDay), 'utf8');
     fs.appendFileSync(logFile, (fresh ? '' : '\n') + sectionText(capture), 'utf8');
   }
+  ensureDir(path.dirname(paths.pendingFile));
   const id = 'pend-' + capture.localDay.replace(/-/g, '') + '-' + randomUUID().slice(0, 8);
   const pending = {
     schema: CAPTURE_SCHEMA,
@@ -175,6 +184,9 @@ export function writeCapture(paths, config, sessionId, capture, now = new Date()
     localDay: capture.localDay,
     localTime: capture.localTime,
     sessionId,
+    projectKey: paths.projectKey ?? null,
+    taskId: typeof extra?.taskId === 'string' && extra.taskId ? extra.taskId : null,
+    sessionTag,
     turn: capture.turn,
     logFile: dailyLog ? logFileRel : null,
     logPath: dailyLog ? logFileRel : null,
