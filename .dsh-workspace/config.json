@@ -1,0 +1,39 @@
+{
+  "schema": "dsh-workspace/config/v1",
+  "title": "我的 DSH 工作区",
+  "enabled": true,
+  "capture": {
+    "enabled": true,
+    "dailyLog": true,
+    "includeToolNames": true,
+    "maxMessageChars": 1200,
+    "maxTurnChars": 4000,
+    "excludeSessions": []
+  },
+  "triggers": {
+    "auto": true,
+    "afterTurns": 4,
+    "idleMinutes": 20,
+    "minPendingForIdle": 1,
+    "maxPending": 20,
+    "cooldownMinutes": 20,
+    "maxAutoRunsPerDay": 6,
+    "sweepIntervalSeconds": 60,
+    "subagentTimeoutMinutes": 8
+  },
+  "health": {
+    "inboxMaxFiles": 20,
+    "inboxMaxAgeDays": 7,
+    "staleProjectDays": 14,
+    "coopOverdueGraceDays": 2,
+    "archiveMaxUnfiledDays": 3
+  },
+  "curator": {
+    "maxPendingInPacket": 12
+  },
+  "mnemon": {
+    "enabled": true,
+    "mode": "optional",
+    "packageName": "dsh-mnemon"
+  }
+}

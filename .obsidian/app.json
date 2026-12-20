@@ -1,0 +1,11 @@
+{
+  "alwaysUpdateLinks": true,
+  "newLinkFormat": "absolute",
+  "useMarkdownLinks": false,
+  "newFileLocation": "folder",
+  "newFileFolderPath": "记录/收件箱",
+  "attachmentFolderPath": "记录/附件",
+  "readableLineLength": true,
+  "showLineNumber": false,
+  "promptDelete": true
+}

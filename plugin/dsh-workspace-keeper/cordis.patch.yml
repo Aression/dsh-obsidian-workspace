@@ -1,0 +1,5 @@
+# Local DSH bundle: one host-only plugin. Workspace settings live in
+# <workspace>/.dsh-workspace/config.json, not in this profile patch.
+- insert:
+    - id: workspace-keeper
+      name: dsh-workspace-keeper

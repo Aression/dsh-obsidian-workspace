@@ -1,0 +1,48 @@
+{
+  "name": "dsh-workspace-keeper",
+  "version": "0.1.0",
+  "description": "Thin DSH plugin for the four-zone Obsidian personal workspace: turn excerpts, health signals and a silent curator subagent.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Aression/dsh-obsidian-workspace.git",
+    "directory": "plugin/dsh-workspace-keeper"
+  },
+  "homepage": "https://github.com/Aression/dsh-obsidian-workspace#readme",
+  "bugs": {
+    "url": "https://github.com/Aression/dsh-obsidian-workspace/issues"
+  },
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "src",
+    "locale",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "check": "node --check index.js"
+  },
+  "engines": {
+    "node": ">=20",
+    "dsh": ">=0.3.0-rc.1 <0.4.0-0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "obsidian",
+    "workspace",
+    "archive"
+  ]
+}

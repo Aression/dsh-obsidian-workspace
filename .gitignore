@@ -1,0 +1,30 @@
+# ===== dsh-workspace-keeper：机器账本 =====
+# 运行时文件不进版本库（可由插件重建）；只保留配置、说明和模板。
+# 白名单写法：新增的 runtime 目录（runs/、backups/、lock 等）自动被忽略。
+.dsh-workspace/*
+!.dsh-workspace/config.json
+!.dsh-workspace/README.md
+!.dsh-workspace/templates/
+!.dsh-workspace/templates/**
+
+# 明确列出被忽略的运行时文件（与上面等价，便于审阅）：
+#   state.json  pending.jsonl  health.json  journal.jsonl  lock.json  runs/  backups/
+
+# ===== 插件依赖 =====
+plugin/*/node_modules/
+plugin/**/node_modules/
+node_modules/
+
+# ===== Obsidian 本地布局与缓存（各人的窗口布局不同，不提交）=====
+.obsidian/workspace.json
+.obsidian/workspace-mobile.json
+.obsidian/cache
+.trash/
+
+# ===== 系统与编辑器杂项 =====
+.DS_Store
+Thumbs.db
+desktop.ini
+*.tmp
+*.swp
+*~
