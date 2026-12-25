@@ -127,7 +127,7 @@ Obsidian → **打开文件夹作为仓库** → 选仓库根目录。左侧应�
 - 单元测试 **25/25** 通过（`cd plugin/dsh-workspace-keeper && npm run check && npm test`）。
 - 真实 DSH 0.3.0-rc.5 Desktop E2E 已通过：看板 API、同源校验、真实会话归档与项目收尾归档、侧边栏看板与归档弹窗校验/取消；真实 vault 切换正常。
 - 尚未在真实 Desktop 长会话验证自动 curator/自动触发与真实 7 天过期自动归档；路由首模型 step、mnemon recall 与 Linux/macOS/CI 仍待验证。
-- 当前为 **v0.3.0 仓库版本**，尚未创建 Git tag / GitHub Release。
+- 当前为 **v0.3.0**，已发布 GitHub Release 与 tag `v0.3.0`。
 
 完整矩阵、未验证边界与已知限制见 [验证状态与已知限制](docs/design/验证状态.md)。
 
@@ -142,7 +142,7 @@ Obsidian → **打开文件夹作为仓库** → 选仓库根目录。左侧应�
 
 ## 路线图
 
-当前版本 v0.3.0 已实现项目归属与路由、阶段归档 v2 与独立 verifier、过期与项目收尾归档、侧边栏看板与看板归档（#1–#8）。下一步是补齐真实桌面长会话自动 curator/自动触发、mnemon recall、Linux/macOS/CI，并确认是否发布 tag / GitHub Release。详见 [v0.3 计划与验收记录](docs/plans/v0.3-plan.md)。
+当前版本 v0.3.0 已实现项目归属与路由、阶段归档 v2 与独立 verifier、过期与项目收尾归档、侧边栏看板与看板归档（#1–#8），并已发布 tag / GitHub Release。下一步是补齐真实桌面长会话自动 curator/自动触发、mnemon recall、Linux/macOS/CI。详见 [v0.3 计划与验收记录](docs/plans/v0.3-plan.md)。
 
 ## 贡献
 

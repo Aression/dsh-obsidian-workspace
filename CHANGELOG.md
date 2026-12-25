@@ -2,9 +2,9 @@
 
 本项目遵循语义化版本；日期为本地验证日期（Asia/Shanghai）。
 
-## [0.3.0] — 2026-12-25（仓库版本；GitHub Release / tag 尚未创建）
+## [0.3.0] — 2026-12-25
 
-v0.3 把「1 个 DSH Workspace = 1 个项目」推进为「项目是逻辑实体，每个 session 归属于一个项目」，并把归档改为「阶段摘要 → 独立只读 verifier → 代码合同校验 → 可追溯落盘」。#1–#8 已实现，#9 的验收、文档与真实 Desktop 测试已完成；Git tag / GitHub Release 待用户确认。详细设计见 [docs/plans/v0.3-plan.md](docs/plans/v0.3-plan.md)、归属契约见 [docs/design/归属与路由.md](docs/design/归属与路由.md)、归档规则见 [归档/README.md](归档/README.md)。
+v0.3 把「1 个 DSH Workspace = 1 个项目」推进为「项目是逻辑实体，每个 session 归属于一个项目」，并把归档改为「阶段摘要 → 独立只读 verifier → 代码合同校验 → 可追溯落盘」。#1–#8 已实现，#9 的验收、文档与真实 Desktop 测试已完成；已发布 GitHub Release 与 tag `v0.3.0`。详细设计见 [docs/plans/v0.3-plan.md](docs/plans/v0.3-plan.md)、归属契约见 [docs/design/归属与路由.md](docs/design/归属与路由.md)、归档规则见 [归档/README.md](归档/README.md)。
 
 ### Added
 
@@ -39,7 +39,6 @@ v0.3 把「1 个 DSH Workspace = 1 个项目」推进为「项目是逻辑实体
 - 未验证：真实 Desktop 长会话自动 curator/自动触发、真实 7 天过期自动归档与 queued 恢复（仅单测 + 假时钟）、真实 `project-router` 首模型 step、mnemon 只读 recall 工具调用、多 workspace 第二工作区、Linux/macOS 与 CI。
 - 归档不删除、不移动原件：项目归档行 `待确认移除`，会话归档行 `原位保留`；取消归档需人写原因并改状态。
 - `staging/`、`archive-requests.json` 等未纳入 curator 账本逐文件哈希（规则禁止 curator 触碰 `.dsh-workspace/**`）。
-- GitHub Release / git tag 尚未创建；最近已发布版本仍为 v0.2.0。
 
 ## [0.2.0] — 2026-12-20（92a903a）
 

@@ -1,6 +1,6 @@
 # 贡献指南
 
-感谢你愿意改进 DSH Obsidian Workspace。这个项目目前处于 v0.3.0（仓库版本；#1–#9 已完成；GitHub Release / tag 尚未创建），很需要真实的 DSH 使用反馈、边缘场景、文档修正和测试。
+感谢你愿意改进 DSH Obsidian Workspace。这个项目目前处于 v0.3.0（#1–#9 已完成；已发布 GitHub Release / tag `v0.3.0`），很需要真实的 DSH 使用反馈、边缘场景、文档修正和测试。
 
 ## 开始之前
 

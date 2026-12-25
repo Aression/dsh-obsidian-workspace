@@ -2,7 +2,7 @@
 
 `dsh-workspace-keeper` 是 [DSH Obsidian Workspace](../../README.md) 的薄 DSH 宿主插件。它是 **DSH profile 全局插件**：跟踪普通 DSH 顶层会话，把每个回合摘录到 vault 的 `记录/日志/<projectKey>/`，维护逻辑项目、会话归属与跨会话任务，经 runtime-context 提供路由候选与任务摘要，并在合适时机调起静默 curator 子代理。**内容判断不在插件里，而在 `.dsh/skills/workspace-keeper/SKILL.md` 与 curator 会话里。**
 
-> 当前版本 **0.3.0**（仓库版本；GitHub Release / tag 尚未创建）：已实现 v0.3 #1–#8——[归属与路由](../../docs/design/归属与路由.md)、[阶段归档 v2 与独立 verifier](../../归档/README.md)、过期自动归档、项目收尾归档、侧边栏看板与看板归档；文档与验收见 [CHANGELOG.md](../../CHANGELOG.md)。最近已发布版本仍是 v0.2.0。
+> 当前版本 **0.3.0**（已发布 GitHub Release / tag `v0.3.0`）：已实现 v0.3 #1–#8——[归属与路由](../../docs/design/归属与路由.md)、[阶段归档 v2 与独立 verifier](../../归档/README.md)、过期自动归档、项目收尾归档、侧边栏看板与看板归档；文档与验收见 [CHANGELOG.md](../../CHANGELOG.md)。
 
 ## v0.3 变化速览
 
