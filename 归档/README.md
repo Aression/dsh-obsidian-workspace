@@ -87,4 +87,4 @@ verified_run: run-YYYYMMDDHHMMSS-<hex>
 ## 目录
 
 - `2026/` — 本年度归档包的父目录（`.gitkeep` 占位）；新年度时建 `归档/<下一年>/`。
-- 归档相关配置在 `.dsh-workspace/config.json` 的 `archive.*`（见 [快速上手](../docs/快速上手.md#配置-dsh-workspaceconfigjson)）。
+- 归档相关配置在 `.dsh-workspace/config.json` 的 `archive.*`（见 [快速上手](../docs/guide/快速上手.md#配置-dsh-workspaceconfigjson)）。

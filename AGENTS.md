@@ -64,4 +64,4 @@
 11. **任务归并不硬来**：只有明确推进某任务且有来源时，才在 curator 回执 `taskAssignments` 里声明；无把握放进 `needsReview` / `unresolved`。
 12. **一个 session 同一时刻只归属一个项目**：不自动 switch；项目级工具 target 必须与当前绑定一致；未归属不是错误但项目级写入会被拒，应先路由或询问用户。未归属回合在 staging 中保留，不丢也不伪造归属。
 
-模板：`.dsh-workspace/templates/`。v0.3 归属/路由与迁移契约：[docs/v0.3-ownership.md](docs/v0.3-ownership.md)；阶段归档 v2 契约：[归档/README.md](归档/README.md)；健康信号与账本定义：[docs/设计说明.md](docs/设计说明.md)。Curator 细则：[.dsh/skills/workspace-keeper/SKILL.md](.dsh/skills/workspace-keeper/SKILL.md)。
+模板：`.dsh-workspace/templates/`。v0.3 归属/路由与迁移契约：[docs/design/归属与路由.md](docs/design/归属与路由.md)；阶段归档 v2 契约：[归档/README.md](归档/README.md)；健康信号与账本定义：[docs/design/设计说明.md](docs/design/设计说明.md)。使用与排障：[docs/guide/快速上手.md](docs/guide/快速上手.md)；文档索引：[docs/README.md](docs/README.md)。Curator 细则：[.dsh/skills/workspace-keeper/SKILL.md](.dsh/skills/workspace-keeper/SKILL.md)。

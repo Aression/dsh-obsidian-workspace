@@ -4,7 +4,7 @@
 
 ## [0.3.0] — 2026-12-25（仓库版本；GitHub Release / tag 尚未创建）
 
-v0.3 把「1 个 DSH Workspace = 1 个项目」推进为「项目是逻辑实体，每个 session 归属于一个项目」，并把归档改为「阶段摘要 → 独立只读 verifier → 代码合同校验 → 可追溯落盘」。#1–#8 已实现，#9 的验收、文档与真实 Desktop 测试已完成；Git tag / GitHub Release 待用户确认。详细设计见 [docs/v0.3-plan.md](docs/v0.3-plan.md)、归属契约见 [docs/v0.3-ownership.md](docs/v0.3-ownership.md)、归档规则见 [归档/README.md](归档/README.md)。
+v0.3 把「1 个 DSH Workspace = 1 个项目」推进为「项目是逻辑实体，每个 session 归属于一个项目」，并把归档改为「阶段摘要 → 独立只读 verifier → 代码合同校验 → 可追溯落盘」。#1–#8 已实现，#9 的验收、文档与真实 Desktop 测试已完成；Git tag / GitHub Release 待用户确认。详细设计见 [docs/plans/v0.3-plan.md](docs/plans/v0.3-plan.md)、归属契约见 [docs/design/归属与路由.md](docs/design/归属与路由.md)、归档规则见 [归档/README.md](归档/README.md)。
 
 ### Added
 
@@ -18,7 +18,7 @@ v0.3 把「1 个 DSH Workspace = 1 个项目」推进为「项目是逻辑实体
 - **#8 看板归档**：`POST /api/dsh-workspace-keeper/archive`（scope、projectKey、sessionId、reason 必填、outcome；幂等），强制理由前后端校验（4–500 字，短理由 400 `invalid-reason`）；状态真实推进 `queued → running → verifying → archived | failed`，失败显示原因；请求持久化重启可读；跨站 Host/Origin 返回 403，未知请求 404、非法作用域 400、方法不允许 405、忙/配置错误 409/503。
 - **归档请求与证据**：`.dsh-workspace/archive-requests.json`；归档 run 在 `.dsh-workspace/runs/<runId>/` 保存 `archive-evidence.json`、candidate/verdict/contract/outcome。
 - **v0.2 → v0.3 迁移**：首次载入自动备份并迁移；CLI `scripts/migrate.mjs` 支持 `status / dry-run / apply / rollback`；session 归属只从旧账本证据恢复，冲突写入迁移报告不臆造。
-- **文档与模板**：`归档/README.md`、`.dsh-workspace/templates/archive.md`、`归档/索引.md`、`AGENTS.md`、`.dsh/skills/workspace-keeper/SKILL.md`、`项目/README.md`、`docs/快速上手.md`、`docs/设计说明.md`、`docs/v0.3-ownership.md`、`docs/v0.3-plan.md` 与两份 README 更新为 v0.3 规则。
+- **文档与模板**：`归档/README.md`、`.dsh-workspace/templates/archive.md`、`归档/索引.md`、`AGENTS.md`、`.dsh/skills/workspace-keeper/SKILL.md`、`项目/README.md`、`docs/guide/快速上手.md`、`docs/design/设计说明.md`、`docs/design/归属与路由.md`、`docs/plans/v0.3-plan.md`、`docs/design/验证状态.md` 与根 README 更新为 v0.3 规则。
 
 ### Changed
 

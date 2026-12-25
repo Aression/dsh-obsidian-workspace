@@ -2,7 +2,7 @@
 
 `dsh-workspace-keeper` 是 [DSH Obsidian Workspace](../../README.md) 的薄 DSH 宿主插件。它是 **DSH profile 全局插件**：跟踪普通 DSH 顶层会话，把每个回合摘录到 vault 的 `记录/日志/<projectKey>/`，维护逻辑项目、会话归属与跨会话任务，经 runtime-context 提供路由候选与任务摘要，并在合适时机调起静默 curator 子代理。**内容判断不在插件里，而在 `.dsh/skills/workspace-keeper/SKILL.md` 与 curator 会话里。**
 
-> 当前版本 **0.3.0**（仓库版本；GitHub Release / tag 尚未创建）：已实现 v0.3 #1–#8——[归属与路由](../../docs/v0.3-ownership.md)、[阶段归档 v2 与独立 verifier](../../归档/README.md)、过期自动归档、项目收尾归档、侧边栏看板与看板归档；文档与验收见 [CHANGELOG.md](../../CHANGELOG.md)。最近已发布版本仍是 v0.2.0。
+> 当前版本 **0.3.0**（仓库版本；GitHub Release / tag 尚未创建）：已实现 v0.3 #1–#8——[归属与路由](../../docs/design/归属与路由.md)、[阶段归档 v2 与独立 verifier](../../归档/README.md)、过期自动归档、项目收尾归档、侧边栏看板与看板归档；文档与验收见 [CHANGELOG.md](../../CHANGELOG.md)。最近已发布版本仍是 v0.2.0。
 
 ## v0.3 变化速览
 
@@ -62,7 +62,7 @@ DSH 顶层会话（turn/start → 消息/工具 → turn/end）
 
 - **跟踪对象**：顶层普通 DSH 会话。跳过 subagent / side / `delegationDepth > 0`、cwd 在 vault 内、`capture.excludeSessions`、`tracking.excludeWorkspaceIds`、`tracking.excludePaths`。workspaceRegistry 只用来取来源提示，不再决定项目。
 - **自动摘录**：每个顶层 turn/end 追加 `### HH:MM · turn N · sess-xxxxxxxx` 到 `记录/日志/<projectKey>/YYYY-MM-DD.md`，同一摘录排进项目 pending。只记用户/助手文本（默认每条 1200 字、单回合 4000 字）+ 工具名称；不记工具输出/推理，不调用 LLM。常见密钥掩码为 `[REDACTED]`（不是万能保险）。
-- **未归属 staging**：只有未路由回合进 staging，按 session 哈希分文件；不自动过期丢弃。消费规则见 [docs/v0.3-ownership.md](../../docs/v0.3-ownership.md) §2.4。
+- **未归属 staging**：只有未路由回合进 staging，按 session 哈希分文件；不自动过期丢弃。消费规则见 [docs/design/归属与路由.md](../../docs/design/归属与路由.md) §2.4。
 - **runtime-context**：`project-router` 在未归属时给候选与操作提示，在已归属时给当前项目提示；`task-digest` 只在已归属时给任务摘要。两者都不是用户发言，不计入摘录。
 - **跨会话任务**：`workspace_task_*` 工具、任务文件与绑定；新 session 不继承旧任务。所有任务工具必须先确认归属；`workspace_task_get` 只查归属项目，不跨项目搜 taskId。
 - **健康信号**：仍为 11 项 v2 指标 + `band: steady | watch | strained`；session 过期天数、归档状态与请求由 `workspace_keeper_status` 与看板（`board/v1`）派生，不新增 health 指标。
@@ -160,7 +160,7 @@ node scripts/migrate.mjs rollback --root D:\path\to\vault   # 默认取最近一
 - 写入失败自动回滚并保留备份。回滚恢复 v2 文件并移除新建的 sessions/routing（以及原本不存在的 registry）；回滚不会删除迁移后新写的日志/pending，建议在开始使用 v0.3 前完成验证。
 - 旧 v0.2 归档包（含 `快照/`）保持可读，不改写；新归档走阶段归档 v2（无 `快照/`），索引 6 列兼容旧 2 列行。
 
-完整契约与边界见 [docs/v0.3-ownership.md](../../docs/v0.3-ownership.md)。
+完整契约与边界见 [docs/design/归属与路由.md](../../docs/design/归属与路由.md)。
 
 ## 开发与测试
 

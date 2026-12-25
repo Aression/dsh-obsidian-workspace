@@ -61,7 +61,7 @@ v0.3 的插件是 profile 全局的：配置 `vaultRoot` 后，新 session 的 r
 - `active` / `paused` 项目超过 `staleProjectDays`（默认 14 天）没更新 `updated` → `staleProjects` 警告（缺 `updated` 时用 README 的修改时间）。
 - `done` 项目超过 `archiveMaxUnfiledDays`（默认 3 天）还在 `项目/` → `doneNotArchived` 警告（`README.md` 的 `status` 为 `done` 时）。
 - 活跃任务 `updated` 超过 `staleTaskDays`（默认 7 天）→ `staleTasks`；任务 `next` 为空 → `taskNoNext`；超过 `unboundTurnHours`（24 小时）的 pending 未绑任务 → `unboundTurns`。
-- 阈值在 `.dsh-workspace/config.json` 的 `health` 段可改。全部健康信号见 `workspace_keeper_health` 与 [设计说明](../docs/设计说明.md)。
+- 阈值在 `.dsh-workspace/config.json` 的 `health` 段可改。全部健康信号见 `workspace_keeper_health` 与 [设计说明](../docs/design/设计说明.md)。
 
 ## 完成与归档
 
