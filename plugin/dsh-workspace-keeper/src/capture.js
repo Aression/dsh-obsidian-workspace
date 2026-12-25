@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { appendJsonLine, ensureDir, localDay, localTime, nowIso, redactSecrets, toPosix, truncate } from './util.js';
+import { appendJsonLine, ensureDir, localDay, localTime, nowIso, readJsonLines, redactSecrets, toPosix, truncate } from './util.js';
 
 export const CAPTURE_SCHEMA = 'dsh-workspace/pending/v1';
 
@@ -168,14 +168,29 @@ export function writeCapture(paths, config, sessionId, capture, now = new Date()
   const logFile = path.join(paths.logDir, capture.localDay + '.md');
   const logFileRel = toPosix(path.relative(paths.root, logFile));
   const dailyLog = config?.capture?.dailyLog !== false;
+  const id = typeof extra?.pendingId === 'string' && extra.pendingId
+    ? extra.pendingId
+    : 'pend-' + capture.localDay.replace(/-/g, '') + '-' + randomUUID().slice(0, 8);
+  const idempotent = extra?.idempotent === true;
+  const existingPending = idempotent
+    ? readJsonLines(paths.pendingFile).find((item) => item && item.id === id) ?? null
+    : null;
   if (dailyLog) {
     ensureDir(paths.logDir);
     const fresh = !fs.existsSync(logFile);
-    if (fresh) fs.writeFileSync(logFile, logHeader(capture.localDay), 'utf8');
-    fs.appendFileSync(logFile, (fresh ? '' : '\n') + sectionText(capture), 'utf8');
+    let anchorAlreadyPresent = false;
+    if (idempotent && !fresh) {
+      try {
+        const text = fs.readFileSync(logFile, 'utf8');
+        anchorAlreadyPresent = text.includes('### ' + anchor + '\n') || text.includes('### ' + anchor + '\r\n');
+      } catch { /* fall through and append */ }
+    }
+    if (!anchorAlreadyPresent) {
+      if (fresh) fs.writeFileSync(logFile, logHeader(capture.localDay), 'utf8');
+      fs.appendFileSync(logFile, (fresh ? '' : '\n') + sectionText(capture), 'utf8');
+    }
   }
   ensureDir(path.dirname(paths.pendingFile));
-  const id = 'pend-' + capture.localDay.replace(/-/g, '') + '-' + randomUUID().slice(0, 8);
   const pending = {
     schema: CAPTURE_SCHEMA,
     id,
@@ -195,8 +210,8 @@ export function writeCapture(paths, config, sessionId, capture, now = new Date()
     excerpt: capture.excerpt,
     reason: 'turn-end',
   };
-  appendJsonLine(paths.pendingFile, pending);
-  return { pending, logFile: dailyLog ? logFileRel : null, logWritten: dailyLog };
+  if (!existingPending) appendJsonLine(paths.pendingFile, pending);
+  return { pending: existingPending ?? pending, logFile: dailyLog ? logFileRel : null, logWritten: dailyLog, reused: Boolean(existingPending) };
 }
 
 export { sectionText };

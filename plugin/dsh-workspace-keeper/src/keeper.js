@@ -26,6 +26,7 @@ import {
   projectPaths, loadRegistry, listTasks, TASK_CLOSED, TASK_STATUSES, currentBindingForSession,
   resolveTaskAssignments, recordBinding,
 } from './projects.js';
+import { ensureMigrated } from './migrate.js';
 
 export const RUN_SCHEMA = 'dsh-workspace/run-result/v1';
 export const PACKET_SCHEMA = 'dsh-workspace/packet/v1';
@@ -33,6 +34,7 @@ export const LOCK_SCHEMA = 'dsh-workspace/lock/v1';
 export const JOURNAL_SCHEMA = 'dsh-workspace/journal/v1';
 
 const RUNTIME_GUARD_FILES = ['state.json', 'pending.jsonl', 'health.json'];
+const GLOBAL_RUNTIME_GUARD_FILES = ['sessions.json', 'routing.jsonl', 'registry.json', 'archive-requests.json'];
 const FENCE = String.fromCharCode(96).repeat(3);
 
 function shortError(error) {
@@ -113,10 +115,13 @@ function snapshotRuntimeLedger(paths, destDir) {
   ensureDir(destDir);
   const hashes = {};
   const ledgerDir = paths.ledgerDir ?? paths.stateDir;
-  for (const name of RUNTIME_GUARD_FILES) {
-    const file = path.join(ledgerDir, name);
-    hashes[name] = sha256File(file);
-    if (hashes[name]) fs.copyFileSync(file, path.join(destDir, name));
+  const entries = [
+    ...RUNTIME_GUARD_FILES.map((name) => ({ key: name, file: path.join(ledgerDir, name) })),
+    ...GLOBAL_RUNTIME_GUARD_FILES.map((name) => ({ key: 'global-' + name, file: path.join(paths.stateDir, name) })),
+  ];
+  for (const { key, file } of entries) {
+    hashes[key] = sha256File(file);
+    if (hashes[key]) fs.copyFileSync(file, path.join(destDir, key));
   }
   return hashes;
 }
@@ -124,8 +129,12 @@ function snapshotRuntimeLedger(paths, destDir) {
 function changedRuntimeLedger(paths, before) {
   const changed = [];
   const ledgerDir = paths.ledgerDir ?? paths.stateDir;
-  for (const name of RUNTIME_GUARD_FILES) {
-    if (sha256File(path.join(ledgerDir, name)) !== before[name]) changed.push(name);
+  const entries = [
+    ...RUNTIME_GUARD_FILES.map((name) => ({ key: name, file: path.join(ledgerDir, name) })),
+    ...GLOBAL_RUNTIME_GUARD_FILES.map((name) => ({ key: 'global-' + name, file: path.join(paths.stateDir, name) })),
+  ];
+  for (const { key, file } of entries) {
+    if (sha256File(file) !== before[key]) changed.push(key);
   }
   return changed;
 }
@@ -134,21 +143,24 @@ function restoreRuntimeLedger(paths, before, copiesDir, violationDir) {
   ensureDir(violationDir);
   const restored = [];
   const ledgerDir = paths.ledgerDir ?? paths.stateDir;
-  for (const name of RUNTIME_GUARD_FILES) {
-    const currentHash = sha256File(path.join(ledgerDir, name));
-    if (currentHash === before[name]) continue;
-    const file = path.join(ledgerDir, name);
+  const entries = [
+    ...RUNTIME_GUARD_FILES.map((name) => ({ key: name, file: path.join(ledgerDir, name) })),
+    ...GLOBAL_RUNTIME_GUARD_FILES.map((name) => ({ key: 'global-' + name, file: path.join(paths.stateDir, name) })),
+  ];
+  for (const { key, file } of entries) {
+    const currentHash = sha256File(file);
+    if (currentHash === before[key]) continue;
     if (currentHash) {
-      try { fs.copyFileSync(file, path.join(violationDir, name)); } catch { /* audit copy best effort */ }
+      try { fs.copyFileSync(file, path.join(violationDir, key)); } catch { /* audit copy best effort */ }
     }
-    const copy = path.join(copiesDir, name);
+    const copy = path.join(copiesDir, key);
     if (fs.existsSync(copy)) {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.copyFileSync(copy, file);
     } else {
       try { fs.unlinkSync(file); } catch { /* ignore */ }
     }
-    restored.push(name);
+    restored.push(key);
   }
   return restored;
 }
@@ -170,30 +182,32 @@ export function blocksToText(output) {
  * parent chat) -> bounded timeout -> dispose. Returns text + stopReason.
  */
 export function createSubagentInvoker({ ctx, parent, config }) {
-  return async function invokeCurator({ root, prompt, timeoutMs }) {
+  return async function invokeCurator({ root, prompt, timeoutMs, label, agentPreset }) {
     const get = typeof ctx?.get === 'function' ? (name) => ctx.get(name) : () => undefined;
     const subagents = get('subagents') ?? ctx?.subagents;
     if (!subagents || typeof subagents.startActivation !== 'function') {
       throw new Error('DSH subagents 服务不可用（无法启动静默 curator）');
     }
+    const runLabel = typeof label === 'string' && label ? label : 'workspace-keeper-curator';
     const controller = new AbortController();
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      try { controller.abort(new Error('workspace-keeper curator timeout')); } catch { /* ignore */ }
+      try { controller.abort(new Error('workspace-keeper ' + runLabel + ' timeout')); } catch { /* ignore */ }
     }, Math.max(1000, Number(timeoutMs) || 8 * 60000));
     let activation = null;
     try {
       const spec = {
         provider: 'spawn',
-        label: 'workspace-keeper-curator',
+        label: runLabel,
         prompt: [{ type: 'text', text: prompt }],
         parent,
         signal: controller.signal,
         delivery: 'caller',
         cwd: root,
       };
-      if (config?.curator?.agentPreset) spec.agentPreset = config.curator.agentPreset;
+      const preset = agentPreset ?? config?.curator?.agentPreset;
+      if (preset) spec.agentPreset = preset;
       activation = await subagents.startActivation(spec);
       const result = await activation.result;
       return {
@@ -206,7 +220,7 @@ export function createSubagentInvoker({ ctx, parent, config }) {
         timedOut,
       };
     } catch (error) {
-      const wrapped = new Error('curator 子代理失败：' + shortError(error));
+      const wrapped = new Error(runLabel + ' 子代理失败：' + shortError(error));
       wrapped.timedOut = timedOut;
       throw wrapped;
     } finally {
@@ -255,7 +269,7 @@ function buildCuratorPrompt({ root, runId, config, packet }) {
   lines.push('');
   lines.push('## 3. 可写边界（违反任意一条 = 整轮回滚，pending 不消费）');
   lines.push('- 允许写：记录/收件箱/、记录/主题/、协作/ 内的非隐藏 .md，以及 项目/' + projectKey + '/ 下的非隐藏 .md（包括本项目 README.md；README 只做必要更新：status/updated/next、当前状态、下一步、任务索引、关键决策/交付物/来源，保留人工正文）。其他项目目录、根级与分区 README 一律不得改。');
-  lines.push('- 归档：最多按 SKILL §5.6 新建 1 个 归档/<YYYY>/<slug>/ 包（包含 快照/ 和 归档说明.md），并按约定更新 归档/索引.md。原位置不要删、不要移。');
+  lines.push('- 归档：v0.3 起 curator 不得新建或修改 归档/** 与 归档/索引.md（归档由独立归档作者 + verifier 流水线负责，经 workspace_session_close / workspace_project_close 或看板触发）。若发现适合归档的阶段线索，只写进 needsReview / unresolved，不自行归档。');
   lines.push('- 唯一允许的删除/移动：把 记录/收件箱/<x>.md 升格为 记录/主题/<new>.md（单文件；目标不能覆盖已有文件；旧路径有入链则不要动），并在回执 moves 声明 from -> to。除此之外不得删除或重命名任何文件。');
   lines.push('- 禁止改：记录/日志/**（只读证据）、其他项目的任何文件、记录/README.md、项目/README.md、协作/README.md、归档/README.md 等根级/分区 README（本项目 项目/' + projectKey + '/README.md 除外）、AGENTS.md、docs/**、.dsh/**、.dsh-workspace/**、plugin/**、.obsidian/**。也不得新建可写范围之外的文件。');
   lines.push('- 不改写用户正文；不编造来源；不删除内容；冲突或不确定标 needs-review。');
@@ -265,7 +279,7 @@ function buildCuratorPrompt({ root, runId, config, packet }) {
   lines.push('## 4. 本轮怎么做');
   lines.push('- 只处理 packet.pending 中列出的条目（最多 ' + packet.limits.maxPendingInPacket + ' 条，按给定顺序）。跳过/未处理的不要列入 pendingProcessed，可在 unresolved 里写原因。');
   lines.push('- 先读对应日志小节/相关项目 README，再决定：没有安全、有来源的改动时就如实报告，不硬写。判断“无需改动”也算已处理，可列 pendingProcessed。');
-  lines.push('- 建议上限：最多 5 条记录类写入、1 个本项目 README 更新、最多 2 个新任务文件、1 个归档包；小步编辑，保留既有结构/人工正文。');
+  lines.push('- 建议上限：最多 5 条记录类写入、1 个本项目 README 更新、最多 2 个新任务文件、0 个归档包；小步编辑，保留既有结构/人工正文。');
   lines.push('- 如果 packet.pending 为空（手动健康检查轮）：只在 health 明确指出、且无需新事实即可安全修复时小改；否则不改文件，回执 pendingProcessed 为空数组。');
   lines.push('- 若发现别人正在改这些文件（内容与刚读不同），停手，不覆盖，写入 unresolved / needsReview。');
   lines.push('- 写文件用可用工具（read/write/edit/glob/grep 等）。不要用 shell 删除/清空/递归移动。');
@@ -290,7 +304,7 @@ function buildCuratorPrompt({ root, runId, config, packet }) {
   lines.push('- pendingProcessed：你本轮确实处理/审阅完毕的 packet.pending id（判断无需改动也可列入；含所有“看了并已决定”的）。不在此列 = 下轮仍保留。绝不能填 packet 以外的 id。');
   lines.push('- files：本轮 diff 里所有新增/修改/删除的文件相对路径（含正斜杠），action 用 created/updated/deleted，note 一句话。空则 []。');
   lines.push('- moves：收件箱升格移动列表，每项 {from,to,note}；磁盘上必须 from 消失、to 是新文件。无则 []。');
-  lines.push('- archives：归档包列表，每项 {path:"归档/<YYYY>/<slug>",note}；磁盘上该目录本轮必须新增 快照/ 与 归档说明.md。无则 []。');
+  lines.push('- archives：必须为空数组 []（v0.3 起 curator 不再写归档包；归档走独立作者 + verifier 流水线）。');
   lines.push('- taskAssignments：跨会话任务归并数组，每项 {taskId, pendingIds, note}。pendingIds 必须同时出现在 pendingProcessed；taskId 必须存在（已有任务，或本轮新建且 files 已列）。没有就 []。');
   lines.push('- needsReview / unresolved：需要人工确认的事 / 本轮没做完或没处理的 pending id 与原因。字符串数组。');
   lines.push('');
@@ -299,7 +313,7 @@ function buildCuratorPrompt({ root, runId, config, packet }) {
 }
 
 function listWritableHint(projectKey) {
-  return ['记录/收件箱/', '记录/主题/', '协作/', '项目/' + projectKey + '/（含本项目 README.md、任务/）', '归档/索引.md + 新归档包'];
+  return ['记录/收件箱/', '记录/主题/', '协作/', '项目/' + projectKey + '/（含本项目 README.md、任务/）'];
 }
 
 /**
@@ -329,6 +343,13 @@ export async function runKeeper(options = {}) {
   }
   const basePaths = workspacePaths(root);
   const { config, warnings: configWarnings } = loadConfig(basePaths);
+  const migration = ensureMigrated(basePaths, { now: started });
+  if (!migration.ok) {
+    return {
+      ...base, ok: false, status: 'migration-failed', error: migration.error || 'v0.2 -> v0.3 迁移失败',
+      summary: '迁移失败，未运行整理。', migration,
+    };
+  }
   const registry = loadRegistry(basePaths);
   let projectKey = typeof options.projectKey === 'string' && options.projectKey.trim() ? options.projectKey.trim() : null;
   let project = projectKey ? registry.projects[projectKey] : null;
@@ -510,7 +531,7 @@ export async function runKeeper(options = {}) {
         tasks: taskSummaries,
         openTaskCount: openTasks.length,
         taskCount: allTasks.length,
-        limits: { pendingInPacket: packetPending.length, maxPendingInPacket: maxPacket, maxRecordWrites: 5, maxProjectReadmes: 2, maxArchivePackages: 1, maxNewTasks: 2 },
+        limits: { pendingInPacket: packetPending.length, maxPendingInPacket: maxPacket, maxRecordWrites: 5, maxProjectReadmes: 2, maxArchivePackages: 0, maxNewTasks: 2 },
         health,
         mnemon,
         writable: listWritableHint(project.key),

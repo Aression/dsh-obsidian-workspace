@@ -1,6 +1,9 @@
 /**
- * v0.2 multi-workspace layer: DSH workspaces are mapped to stable project keys
- * in one central Obsidian vault; task notes and session bindings live here.
+ * Project identity, project notes, cross-session tasks and task bindings.
+ *
+ * v0.3: a project is a logical entity independent of any DSH workspace. The
+ * workspace/path fields are provenance hints only; session -> project
+ * attribution lives in sessions.json + routing.jsonl (src/sessions.js).
  * This module is host-independent (no DSH imports) so keeper tests can run in Node.
  */
 import fs from 'node:fs';
@@ -8,15 +11,17 @@ import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import {
   appendJsonLine, ensureDir, localDay, nowIso, parseFrontmatter, readJson, readJsonLines,
-  sha256, toPosix, writeFileAtomic, writeJsonAtomic,
+  toPosix, writeFileAtomic, writeJsonAtomic,
 } from './util.js';
+import { readPending } from './workspace.js';
 
-export const REGISTRY_SCHEMA = 'dsh-workspace/registry/v2';
+export const REGISTRY_SCHEMA = 'dsh-workspace/registry/v3';
+export const REGISTRY_VERSION = 3;
 export const BINDING_SCHEMA = 'dsh-workspace/binding/v1';
 export const RUNTIME_SCHEMA = 'dsh-workspace/runtime/v1';
 export const TASK_STATUSES = ['active', 'waiting', 'blocked', 'paused', 'done', 'abandoned'];
 export const TASK_CLOSED = new Set(['done', 'abandoned', 'closed', 'completed']);
-export const PROJECT_STATUSES = ['active', 'paused', 'muted'];
+export const PROJECT_STATUSES = ['active', 'paused', 'done'];
 
 function normPath(p) {
   if (typeof p !== 'string' || !p.trim()) return null;
@@ -46,8 +51,28 @@ function slugFor(value) {
   return s || 'project';
 }
 
+/** Normalize a title for duplicate detection: case, width, whitespace and punctuation are ignored. */
+export function titleKey(value) {
+  return String(value ?? '').normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
+}
+
+export function normalizeProjectStatus(value) {
+  const s = String(value ?? '').trim().toLowerCase();
+  if (s === 'muted') return 'paused';
+  return PROJECT_STATUSES.includes(s) ? s : 'active';
+}
+
+export function uniqueProjectKey(registry, title) {
+  const slug = slugFor(title);
+  for (let i = 0; i < 32; i += 1) {
+    const key = slug + '-' + randomBytes(2).toString('hex');
+    if (!registry.projects[key]) return key;
+  }
+  return slug + '-' + randomUUID().slice(0, 8);
+}
+
 // ---------------------------------------------------------------------------
-// Registry: workspace (DSH-owned) -> project key (vault-owned, stable)
+// Registry: logical project identity + provenance hints (v3)
 // ---------------------------------------------------------------------------
 
 export function loadRegistry(paths) {
@@ -59,16 +84,20 @@ export function loadRegistry(paths) {
       projects[key] = { ...value, key };
     }
   }
+  const hasRaw = raw !== null && typeof raw === 'object' && !Array.isArray(raw);
+  const version = hasRaw ? (Number(raw.version) || (String(raw.schema || '').endsWith('/v3') ? 3 : 2)) : REGISTRY_VERSION;
   return {
-    schema: REGISTRY_SCHEMA,
-    version: 2,
-    updatedAt: raw && typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
+    schema: hasRaw && typeof raw.schema === 'string' ? raw.schema : REGISTRY_SCHEMA,
+    version,
+    updatedAt: hasRaw && typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
+    migration: hasRaw && raw.migration && typeof raw.migration === 'object' ? raw.migration : null,
     projects,
   };
 }
 
 export function saveRegistry(paths, registry, now = new Date()) {
-  const out = { schema: REGISTRY_SCHEMA, version: 2, updatedAt: nowIso(now), projects: registry.projects || {} };
+  const out = { schema: REGISTRY_SCHEMA, version: REGISTRY_VERSION, updatedAt: nowIso(now), projects: registry.projects || {} };
+  if (registry.migration && typeof registry.migration === 'object') out.migration = registry.migration;
   writeJsonAtomic(paths.registryFile, out);
   return out;
 }
@@ -77,88 +106,12 @@ export function listProjects(registry) {
   return Object.values(registry?.projects ?? {});
 }
 
-/**
- * Find the stable project for a top-level session. DSH Workspace membership
- * (sessionIds) wins; then cwd exact/ancestor match; finally cwd fallback allows
- * sessions whose registry service is unavailable. The registry is written only
- * when something changed. The vault's own directory is never tracked.
- */
-export function resolveProject({ paths, config, workspaces = [], sessionId, cwd = null, now = new Date() }) {
-  const cleanCwd = cwd ? path.resolve(String(cwd)) : null;
-  if (cleanCwd && isUnder(paths.root, cleanCwd)) return { ok: false, reason: 'vault-path' };
-  if (sessionId && (config?.capture?.excludeSessions ?? []).includes(sessionId)) {
-    return { ok: false, reason: 'excluded-session' };
-  }
-  const wsList = Array.isArray(workspaces) ? workspaces : [];
-  let match = null;
-  if (sessionId) {
-    match = wsList.find((ws) => Array.isArray(ws?.sessionIds) && ws.sessionIds.includes(sessionId)) || null;
-  }
-  if (!match && cleanCwd) {
-    const candidates = wsList
-      .filter((ws) => typeof ws?.path === 'string' && isUnder(ws.path, cleanCwd))
-      .sort((a, b) => path.resolve(b.path).length - path.resolve(a.path).length);
-    match = candidates[0] || null;
-  }
-  let wsId;
-  let wsPath;
-  let wsTitle;
-  if (match) {
-    wsPath = path.resolve(match.path || cleanCwd);
-    wsId = String(match.id ?? ('path:' + normPath(wsPath)));
-    wsTitle = match.title || path.basename(wsPath) || '未命名工作区';
-  } else if (cleanCwd) {
-    wsPath = cleanCwd;
-    wsId = 'path:' + normPath(wsPath);
-    wsTitle = path.basename(wsPath) || '未命名工作区';
-  } else {
-    return { ok: false, reason: 'no-cwd' };
-  }
-
-  const tracking = config?.tracking ?? {};
-  const excludedPaths = Array.isArray(tracking.excludePaths) ? tracking.excludePaths : [];
-  if ((tracking.excludeWorkspaceIds ?? []).includes(wsId) || excludedPaths.some((p) => cleanCwd && (normPath(p) === normPath(cleanCwd) || isUnder(p, cleanCwd)))) {
-    return { ok: false, reason: 'excluded' };
-  }
-
-  const registry = loadRegistry(paths);
-  const all = listProjects(registry);
-  const found = all.find((p) => (Array.isArray(p.workspaceIds) && p.workspaceIds.map(String).includes(wsId))
-    || (Array.isArray(p.paths) && p.paths.some((x) => normPath(x) === normPath(wsPath)))) || null;
-  let changed = false;
-  let project;
-  if (found) {
-    project = found;
-    if (!Array.isArray(project.workspaceIds)) project.workspaceIds = [];
-    if (!Array.isArray(project.paths)) project.paths = [];
-    if (!project.workspaceIds.map(String).includes(wsId)) { project.workspaceIds.push(wsId); changed = true; }
-    if (!project.paths.some((x) => normPath(x) === normPath(wsPath))) { project.paths.push(wsPath); changed = true; }
-    if (typeof project.status !== 'string') { project.status = 'active'; changed = true; }
-  } else {
-    let key = slugFor(wsTitle || path.basename(wsPath)) + '-' + sha256(wsId + '|' + normPath(wsPath)).slice(0, 4);
-    let n = 2;
-    while (registry.projects[key]) { key = slugFor(wsTitle) + '-' + sha256(wsId + '|' + normPath(wsPath)).slice(0, 4) + '-' + n; n += 1; }
-    project = {
-      key,
-      title: oneLine(wsTitle, 120) || '未命名工作区',
-      workspaceIds: [wsId],
-      paths: [wsPath],
-      status: 'active',
-      createdAt: nowIso(now),
-      lastActivityAt: null,
-    };
-    registry.projects[key] = project;
-    changed = true;
-  }
-  if (changed) saveRegistry(paths, registry, now);
-  return { ok: true, project, created: !found, changed, workspaceId: wsId, workspacePath: wsPath };
-}
-
 export function touchProject(paths, projectKey, now = new Date()) {
   const registry = loadRegistry(paths);
   const project = registry.projects[projectKey];
   if (!project) return null;
   project.lastActivityAt = nowIso(now);
+  project.updatedAt = nowIso(now);
   saveRegistry(paths, registry, now);
   return project;
 }
@@ -199,26 +152,33 @@ export function projectPaths(base, projectKey) {
 function projectReadmeTemplate(project, day) {
   const title = oneLine(project.title, 120) || project.key;
   const paths = (project.paths || []).map((p) => '  - ' + yamlString(p)).join('\n');
+  const goal = oneLine(project.goal ?? '', 500) || '（待补充）';
+  const next = oneLine(project.next ?? '', 300) || '待确认';
+  const sourceLines = [];
+  if (project.sourceWorkspace?.path) sourceLines.push('- 来源工作区（仅提示，不是项目身份）：`' + toPosix(project.sourceWorkspace.path) + '`');
+  if (project.route?.reason) sourceLines.push('- 创建理由：' + oneLine(project.route.reason, 500));
+  if (project.route?.evidence) sourceLines.push('- 初始用户输入：' + oneLine(project.route.evidence, 1000));
   return [
     '---',
     'type: project',
     'project: ' + project.key,
     'title: ' + yamlString(title),
-    'status: active',
+    'status: ' + normalizeProjectStatus(project.status),
     'created: ' + day,
     'updated: ' + day,
-    'next: ""',
+    'goal: ' + yamlString(project.goal ?? '', 500),
+    'next: ' + yamlString(next, 300),
     'workspaces:',
     paths || '  []',
     '---',
     '',
     '# ' + title,
     '',
-    '> 由 dsh-workspace-keeper 在首次顶层回合时惰性创建。记录本 DSH 工作区的项目状态；工作区本身不需要放进 DSH 的 Workspace 列表。',
+    '> 由 dsh-workspace-keeper 在项目首次路由时创建。项目独立于 DSH workspace；workspaces 只是来源提示，不是归属约束。',
     '',
     '## 目标',
     '',
-    '（待补充）',
+    goal,
     '',
     '## 当前状态',
     '',
@@ -226,7 +186,7 @@ function projectReadmeTemplate(project, day) {
     '',
     '## 下一步',
     '',
-    '（待补充）',
+    next,
     '',
     '## 任务',
     '',
@@ -238,6 +198,8 @@ function projectReadmeTemplate(project, day) {
     '',
     '## 来源',
     '',
+    ...(sourceLines.length ? sourceLines : []),
+    ...(sourceLines.length ? [''] : []),
   ].join('\n');
 }
 
@@ -256,6 +218,88 @@ export function ensureProjectScaffold(paths, project, now = new Date()) {
     readme = pp.projectReadme;
   }
   return { createdReadme, readme };
+}
+
+function firstSectionLine(body, heading) {
+  const lines = String(body ?? '').split(/\r?\n/);
+  const prefix = '## ' + heading;
+  let start = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines[i].trim() === prefix) { start = i + 1; break; }
+  }
+  if (start < 0) return '';
+  for (let i = start; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    if (line.startsWith('## ')) break;
+    if (!line || line.startsWith('<!--') || line === '（待补充）' || line === '（待整理）') continue;
+    return oneLine(line.replace(/^[-*]\s+/, ''), 300);
+  }
+  return '';
+}
+
+function firstHeading(body) {
+  for (const raw of String(body ?? '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.startsWith('# ')) return oneLine(line.slice(2), 120);
+  }
+  return '';
+}
+
+/**
+ * Read the current project view. README frontmatter/body wins over the cached
+ * identity fields in registry; the registry supplies identity and fallbacks.
+ */
+export function projectView(paths, project, options = {}) {
+  const pp = projectPaths(paths, project.key);
+  let fm = {};
+  let body = '';
+  try {
+    const parsed = parseFrontmatter(fs.readFileSync(pp.projectReadme, 'utf8'));
+    fm = parsed.data;
+    body = parsed.body;
+  } catch { /* migrated/partial projects may not have a README yet */ }
+  const statusRaw = fm.status ?? project.status ?? 'active';
+  const status = normalizeProjectStatus(statusRaw);
+  const title = oneLine(fm.title || firstHeading(body) || project.title || project.key, 120) || project.key;
+  const goal = oneLine(fm.goal || firstSectionLine(body, '目标') || project.goal || '', 500);
+  const next = oneLine(fm.next || firstSectionLine(body, '下一步') || project.next || '待确认', 300) || '待确认';
+  let openTaskCount = null;
+  let pendingCount = null;
+  if (options.counts !== false) {
+    try { openTaskCount = listTasks(paths, project.key).filter((t) => !TASK_CLOSED.has(t.status)).length; } catch { openTaskCount = 0; }
+    try { pendingCount = readPending(pp).length; } catch { pendingCount = 0; }
+  }
+  return {
+    key: project.key,
+    title,
+    goal,
+    next,
+    status,
+    legacy: project.legacy === true,
+    createdBy: project.createdBy ?? (project.legacy ? 'migration' : 'agent-route'),
+    createdAt: project.createdAt ?? null,
+    updatedAt: typeof fm.updated === 'string' && fm.updated ? fm.updated : (project.updatedAt ?? null),
+    lastActivityAt: project.lastActivityAt ?? project.updatedAt ?? project.createdAt ?? null,
+    archivedAt: project.archivedAt ?? null,
+    archivePath: project.archivePath ?? null,
+    archive: project.archive && typeof project.archive === 'object'
+      ? project.archive
+      : { state: project.archivedAt ? 'archived' : 'none', requestId: null, runId: null, archivePath: project.archivePath ?? null, at: null, error: null },
+    workspaceHints: Array.isArray(project.workspaceIds) ? project.workspaceIds.map(String) : [],
+    paths: Array.isArray(project.paths) ? project.paths.slice() : [],
+    ...(openTaskCount !== null ? { openTaskCount } : {}),
+    ...(pendingCount !== null ? { pendingCount } : {}),
+  };
+}
+
+export function listProjectViews(paths, registry, options = {}) {
+  const views = listProjects(registry).map((project) => projectView(paths, project, options));
+  views.sort((a, b) => {
+    const ta = Date.parse(String(a.lastActivityAt ?? '')) || 0;
+    const tb = Date.parse(String(b.lastActivityAt ?? '')) || 0;
+    return tb - ta || String(a.key).localeCompare(String(b.key));
+  });
+  return views;
 }
 
 // ---------------------------------------------------------------------------
@@ -461,6 +505,98 @@ export function saveRuntime(paths, runtime, now = new Date()) {
   const out = { ...runtime, schema: RUNTIME_SCHEMA, updatedAt: nowIso(now) };
   writeJsonAtomic(paths.runtimeFile, out);
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Project archive lifecycle (v0.3, issue #6)
+// ---------------------------------------------------------------------------
+
+const PROJECT_ARCHIVE_STATES = ['none', 'queued', 'running', 'verifying', 'archived', 'failed'];
+
+function normalizeProjectArchive(raw, project) {
+  const a = raw && typeof raw === 'object' ? raw : {};
+  const fallback = project?.archivedAt ? 'archived' : 'none';
+  return {
+    state: PROJECT_ARCHIVE_STATES.includes(a.state) ? a.state : fallback,
+    requestId: a.requestId ?? null,
+    runId: a.runId ?? null,
+    archivePath: a.archivePath ?? project?.archivePath ?? null,
+    at: a.at ?? null,
+    error: a.error ?? null,
+  };
+}
+
+export function isProjectArchived(project) {
+  return Boolean(project?.archivedAt || project?.archivePath || project?.archive?.state === 'archived');
+}
+
+/**
+ * Patch a project's archive state. Only `archived` marks the project done and
+ * records archivedAt/archivePath; failed/queued/running never change status.
+ */
+export function markProjectArchive(paths, projectKey, patch = {}, now = new Date()) {
+  const registry = loadRegistry(paths);
+  const project = registry.projects[projectKey];
+  if (!project) return null;
+  const p = patch && typeof patch === 'object' ? patch : {};
+  const archive = normalizeProjectArchive({ ...(project.archive && typeof project.archive === 'object' ? project.archive : {}), ...p }, project);
+  project.archive = archive;
+  if (archive.state === 'archived') {
+    project.status = 'done';
+    project.archivedAt = p.archivedAt ?? project.archivedAt ?? nowIso(now);
+    project.archivePath = p.archivePath ?? archive.archivePath ?? project.archivePath ?? null;
+    archive.archivePath = project.archivePath;
+    archive.at = archive.at ?? nowIso(now);
+  }
+  project.updatedAt = nowIso(now);
+  saveRegistry(paths, registry, now);
+  return project;
+}
+
+export function resetProjectArchiveState(paths, projectKey, error, now = new Date()) {
+  const registry = loadRegistry(paths);
+  const project = registry.projects[projectKey];
+  if (!project) return null;
+  project.archive = normalizeProjectArchive({ ...(project.archive || {}), state: 'none', error: error ?? null }, project);
+  project.updatedAt = nowIso(now);
+  saveRegistry(paths, registry, now);
+  return project;
+}
+
+/**
+ * Sync machine fields in the project README frontmatter (status/updated/archive
+ * link). Human body text is preserved byte-for-byte.
+ */
+export function syncProjectReadmeArchive(paths, projectKey, { archivePath, archivedAt, now = new Date() } = {}) {
+  const pp = projectPaths(paths, projectKey);
+  let text;
+  try { text = fs.readFileSync(pp.projectReadme, 'utf8'); } catch { return { updated: false, missing: true }; }
+  const day = localDay(now);
+  const link = archivePath ? '[[' + String(archivePath).replace(/\.md$/i, '') + '|归档说明]]' : '';
+  const fmRe = /^(\uFEFF?---\r?\n)([\s\S]*?)(\r?\n---(?:\r?\n|$))/;
+  const m = fmRe.exec(text);
+  let next;
+  if (m) {
+    let block = m[2];
+    const setField = (key, value) => {
+      const re = new RegExp('^' + key + ':.*$', 'm');
+      if (re.test(block)) block = block.replace(re, key + ': ' + value);
+      else block += '\n' + key + ': ' + value;
+    };
+    setField('status', 'done');
+    setField('updated', day);
+    if (archivedAt) setField('archived_at', JSON.stringify(archivedAt));
+    if (link) setField('archive', JSON.stringify(link));
+    next = m[1] + block + m[3] + text.slice(m[0].length);
+  } else {
+    const head = ['---', 'status: done', 'updated: ' + day];
+    if (archivedAt) head.push('archived_at: ' + JSON.stringify(archivedAt));
+    if (link) head.push('archive: ' + JSON.stringify(link));
+    head.push('---', '');
+    next = head.join('\n') + text;
+  }
+  writeFileAtomic(pp.projectReadme, next);
+  return { updated: true, missing: false, path: pp.projectReadme };
 }
 
 export { taskRel, isUnder, normPath };

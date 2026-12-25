@@ -1,7 +1,8 @@
 /**
  * Semantic guard for one curator run. The actual diff comes from snapshots.
  * Only small, reviewable writes are allowed; removing inbox entries requires a
- * declared 收件箱 -> 主题 promotion; archive additions require a declaration.
+ * declared 收件箱 -> 主题 promotion. v0.3: curators may never write 归档/** or
+ * 归档/索引.md — archives go through the author + verifier pipeline.
  */
 import { diffSnapshots } from './snapshot.js';
 
@@ -55,15 +56,15 @@ export function validateWorkspaceChanges({ before, after, result, packetIds = []
     if (!diff.added.includes(to)) push('move-target-not-added', '声明的移动目标不是本轮新建文件（不允许覆盖已有文件）', { path: to });
   }
 
-  // 2. Added/modified files must be in a writable human area, or be an archive addition.
+  // 2. Added/modified files must be in a writable human area. 归档/** is never writable by curator.
   for (const rel of diff.modified) {
     if (classifySimpleWrite(rel, projectKey)) continue;
-    if (rel === '归档/索引.md') continue;
+    if (rel.startsWith('归档/')) { push('archive-write-forbidden', 'v0.3 起 curator 不得修改 归档/**；归档走独立作者 + verifier 流水线', { path: rel, change: 'modified' }); continue; }
     push('readonly-write', '修改了只读或受保护路径；curator 的写入被回滚', { path: rel, change: 'modified' });
   }
   for (const rel of diff.added) {
     if (classifySimpleWrite(rel, projectKey)) continue;
-    if (rel.startsWith('归档/')) continue; // checked against archive declarations below
+    if (rel.startsWith('归档/')) { push('archive-write-forbidden', 'v0.3 起 curator 不得新建 归档/** 文件；归档走独立作者 + verifier 流水线', { path: rel, change: 'added' }); continue; }
     push('readonly-write', '新建了可写范围之外 / 非 Markdown 的文件；curator 的写入被回滚', { path: rel, change: 'added' });
   }
   for (const rel of diff.deleted) {
@@ -71,28 +72,9 @@ export function validateWorkspaceChanges({ before, after, result, packetIds = []
     push('deletion-not-allowed', '删除只允许通过已声明的 收件箱 -> 主题 升格移动', { path: rel });
   }
 
-  // 3. Archive additions: declared folder, summary + snapshot present, no touching existing archives.
-  const archiveBases = [];
-  if (archives.length > 1) push('archive-limit', '一轮最多新建 1 个归档包');
-  const beforeKeys = Object.keys(before?.files ?? {});
-  const afterKeys = Object.keys(after?.files ?? {});
-  for (const a of archives) {
-    const base = a?.path;
-    if (typeof base !== 'string' || !isArchiveDeclaration(base)) { push('invalid-archive-path', '归档 path 必须形如 归档/<YYYY>/<slug>'); continue; }
-    const folder = base + '/';
-    archiveBases.push(base);
-    if (beforeKeys.some((k) => k.startsWith(folder))) push('archive-target-existed', '该归档目录本轮前已存在；不得重复归档', { path: base });
-    const newUnder = diff.added.filter((k) => k.startsWith(folder));
-    if (!newUnder.length) push('archive-no-new-files', '声明了归档包但本轮没有在该目录新增任何文件', { path: base });
-    if (!afterKeys.includes(folder + '归档说明.md')) push('archive-missing-summary', '归档包缺少 归档说明.md', { path: base });
-    if (!newUnder.some((k) => k.startsWith(folder + '快照/'))) push('archive-missing-snapshot', '归档包缺少 快照/ 下的文件', { path: base });
-  }
-  for (const rel of diff.added) {
-    if (!rel.startsWith('归档/') || rel === '归档/索引.md') continue;
-    if (!archiveBases.some((b) => rel.startsWith(b + '/'))) push('unclaimed-archive-write', '新增归档文件没有对应的 archives 声明', { path: rel });
-  }
-  if (archives.length > 0 && !diff.modified.includes('归档/索引.md') && !diff.added.includes('归档/索引.md')) {
-    warnings.push('创建了归档包但没有更新 归档/索引.md');
+  // 3. Archive declarations are forbidden for curators in v0.3.
+  if (archives.length > 0) {
+    push('archive-not-allowed', 'v0.3 起 curator 不得声明 archives；归档由 workspace_session_close / workspace_project_close / 看板触发');
   }
 
   // 4. Pending consumption must stay inside this packet.
@@ -107,7 +89,6 @@ export function validateWorkspaceChanges({ before, after, result, packetIds = []
   for (const p of [...diff.added, ...diff.modified, ...diff.deleted]) if (!reportedFiles.has(p)) warnings.push('改动未在 files 中报告：' + p);
   for (const p of reportedFiles) if (!diff.added.includes(p) && !diff.modified.includes(p) && !diff.deleted.includes(p)) warnings.push('files 报告了未变化的路径：' + p);
 
-  const archiveIndexTouched = diff.added.includes('归档/索引.md') || diff.modified.includes('归档/索引.md');
   return {
     ok: violations.length === 0,
     violations,
@@ -115,8 +96,8 @@ export function validateWorkspaceChanges({ before, after, result, packetIds = []
     diff,
     acceptedPending,
     moves: moves.filter((m) => moveFrom.has(m?.from) && moveTo.has(m?.to)),
-    archives,
-    archiveIndexTouched,
+    archives: [],
+    archiveIndexTouched: false,
     stats: { added: diff.added.length, modified: diff.modified.length, deleted: diff.deleted.length },
   };
 }

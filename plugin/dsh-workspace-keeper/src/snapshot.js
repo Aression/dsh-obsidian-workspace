@@ -12,7 +12,11 @@ import { ensureDir, sha256, toPosix, writeFileAtomic } from './util.js';
 export const SNAPSHOT_SCHEMA = 'dsh-workspace/snapshot/v1';
 export const DEFAULT_MAX_BACKUP_FILE_BYTES = 8 * 1024 * 1024;
 
-const RUNTIME_FILES = new Set(['state.json', 'pending.jsonl', 'health.json', 'journal.jsonl', 'lock.json', 'registry.json', 'runtime.json', 'bindings.jsonl']);
+const RUNTIME_FILES = new Set([
+  'state.json', 'pending.jsonl', 'health.json', 'journal.jsonl', 'lock.json',
+  'registry.json', 'runtime.json', 'bindings.jsonl', 'sessions.json', 'routing.jsonl',
+  'archive-requests.json',
+]);
 const TRANSIENT_BASENAMES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini']);
 
 export function isExcludedFromSnapshot(rel) {
@@ -25,7 +29,7 @@ export function isExcludedFromSnapshot(rel) {
   if (segs[0] === '.dsh-workspace') {
     const rest = segs.slice(1).join('/');
     if (RUNTIME_FILES.has(rest)) return true;
-    if (/^(runs|backups|quarantine|projects)(\/|$)/.test(rest)) return true;
+    if (/^(runs|backups|quarantine|projects|staging)(\/|$)/.test(rest)) return true;
   }
   return false;
 }

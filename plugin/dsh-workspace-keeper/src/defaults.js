@@ -49,6 +49,19 @@ export const DEFAULT_CONFIG = {
     mode: 'optional',
     packageName: 'dsh-mnemon',
   },
+  archive: {
+    sessionStaleDays: 7,
+    laterSessionsMax: 3,
+    laterAnchorsPerSession: 2,
+    autoSessionArchive: true,
+    autoAttemptsPerSession: 1,
+    summarySoftLimit: 1800,
+    summaryHardLimit: 3000,
+    reasonMinChars: 4,
+    reasonMaxChars: 500,
+    authorTimeoutMinutes: 6,
+    verifierTimeoutMinutes: 4,
+  },
 };
 
 const isPlain = (value) =>
@@ -108,6 +121,19 @@ export function normalizeConfig(raw) {
   cfg.curator.maxPendingInPacket = Math.round(numberIn(cfg.curator.maxPendingInPacket, 12, 1, 100));
   cfg.mnemon.packageName = typeof cfg.mnemon.packageName === 'string' && cfg.mnemon.packageName
     ? cfg.mnemon.packageName : 'dsh-mnemon';
+
+  const a = cfg.archive;
+  a.sessionStaleDays = numberIn(a.sessionStaleDays, 7, 0, 3650);
+  a.laterSessionsMax = Math.round(numberIn(a.laterSessionsMax, 3, 0, 20));
+  a.laterAnchorsPerSession = Math.round(numberIn(a.laterAnchorsPerSession, 2, 0, 10));
+  a.autoAttemptsPerSession = Math.round(numberIn(a.autoAttemptsPerSession, 1, 0, 10));
+  a.summarySoftLimit = Math.round(numberIn(a.summarySoftLimit, 1800, 200, 20000));
+  a.summaryHardLimit = Math.round(numberIn(a.summaryHardLimit, 3000, a.summarySoftLimit, 40000));
+  a.reasonMinChars = Math.round(numberIn(a.reasonMinChars, 4, 1, 200));
+  a.reasonMaxChars = Math.round(numberIn(a.reasonMaxChars, 500, a.reasonMinChars, 2000));
+  a.authorTimeoutMinutes = numberIn(a.authorTimeoutMinutes, 6, 1, 60);
+  a.verifierTimeoutMinutes = numberIn(a.verifierTimeoutMinutes, 4, 1, 60);
+  a.autoSessionArchive = a.autoSessionArchive !== false;
   cfg.enabled = Boolean(cfg.enabled);
   return cfg;
 }

@@ -14,7 +14,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
   loadConfig, loadState, saveState, readPending, pendingSummary,
-  workspacePaths, findWorkspaceRoot, isContentMarkdown,
+  workspacePaths, findWorkspaceRoot, isContentMarkdown, isInsideRoot,
 } from './src/workspace.js';
 import {
   createCaptureStore, beginTurn, observeUserMessage, observeAssistantMessage,
@@ -25,12 +25,22 @@ import { detectMnemon } from './src/mnemon.js';
 import { evaluateAutoTrigger } from './src/trigger.js';
 import { runKeeper, createSubagentInvoker } from './src/keeper.js';
 import {
-  loadRegistry, listProjects, resolveProject, touchProject, findProject,
+  loadRegistry, listProjects, touchProject, findProject,
   projectPaths, ensureProjectScaffold, listTasks, findTask, createTask,
   currentBindingForSession, recordBinding, buildTaskDigest, loadRuntime, saveRuntime,
-  TASK_CLOSED, TASK_STATUSES,
+  TASK_CLOSED, TASK_STATUSES, projectView, listProjectViews, isProjectArchived,
 } from './src/projects.js';
-import { newRunId, nowIso, readJson, listFiles, parseFrontmatter, toPosix } from './src/util.js';
+import {
+  loadSessionIndex, routeSession, resolveBoundProject, sessionsForProject, unroutedSessions,
+  sessionView, stagingSummary, appendStaging, touchTrackedSession,
+  sessionLifecycle, autoArchiveEligibility, laterSessionsFor, isSessionArchived,
+} from './src/sessions.js';
+import {
+  createArchiveRequest, runArchive, loadArchiveRequests, recentArchiveRequests,
+  activeRequestFor, autoArchiveReason, plannedArchiveDir, OUTCOMES,
+} from './src/archive.js';
+import { ensureMigrated } from './src/migrate.js';
+import { newRunId, nowIso, readJson, listFiles, parseFrontmatter, toPosix, truncate, redactSecrets } from './src/util.js';
 
 export const name = 'dsh-workspace-keeper';
 export const inject = ['tools', 'agents', 'subagents', 'systemPrompt'];
@@ -42,6 +52,7 @@ const PLUGIN_VERSION = (() => {
 const SWEEP_TICK_MS = 15000;
 const POST_TURN_DELAY_MS = 1500;
 const MAX_NEEDS_REVIEW_ITEMS = 25;
+const ROUTER_CANDIDATE_LIMIT = 5;
 const HANDLED_EVENTS = new Set(['turn/start', 'user/message', 'assistant/message', 'tool/call', 'turn/end']);
 
 function isInternalHeader(header) {
@@ -88,7 +99,6 @@ export function apply(ctx, rawConfig = {}) {
   const postTurnTimers = new Map();      // projectKey -> debounce timer
   const lastSweepAt = new Map();         // projectKey -> ms, throttle
   const lastDecisionByProject = new Map();
-  const scaffolded = new Set();
   const timers = new Set();
   const background = new Set();
   const diagnostics = {
@@ -98,17 +108,57 @@ export function apply(ctx, rawConfig = {}) {
     lastSweepAt: null,
     lastEventAt: null,
     lastDigestAt: null,
+    lastRouterAt: null,
+    lastRouteAt: null,
     lastAutoStartAt: null,
     lastAutoResult: null,
+    lastArchiveStartAt: null,
+    lastArchiveResult: null,
+    lastArchiveSkip: null,
     lastError: null,
     lastSkip: null,
   };
   let runningProjectKey = null;
+  let archiveRunning = null;
   let disposed = false;
+  let migration = { ok: true, status: 'not-run', dryRun: false };
+  const httpDisposers = [];
+  const API_BASE = '/api/dsh-workspace-keeper';
+  const oneLineText = (value, max = 400) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
 
   function reportError(stage, error) {
     diagnostics.lastError = { at: nowIso(new Date()), stage, message: shortError(error) };
     try { ctx.logger?.warn?.('[dsh-workspace-keeper] ' + stage + ': ' + textError(error)); } catch { /* ignore */ }
+  }
+
+  if (base) {
+    try {
+      migration = ensureMigrated(base, { now: new Date() });
+      diagnostics.migration = { ok: migration.ok, status: migration.status, fromVersion: migration.fromVersion ?? null, backupDir: migration.backupDir ?? null };
+      if (!migration.ok) reportError('migration', new Error(migration.error || migration.status || 'migration failed'));
+    } catch (error) {
+      migration = { ok: false, status: 'migration-failed', error: textError(error) };
+      diagnostics.migration = { ok: false, status: migration.status, error: textError(error) };
+      reportError('migration', error);
+    }
+  }
+
+  /** Return a structured error when the vault is unusable; retry a failed migration once per call. */
+  function ensureReady() {
+    if (!base) return notConfigured();
+    if (migration.ok === false) {
+      try {
+        migration = ensureMigrated(base, { now: new Date() });
+        diagnostics.migration = { ok: migration.ok, status: migration.status, fromVersion: migration.fromVersion ?? null, backupDir: migration.backupDir ?? null };
+      } catch (error) {
+        migration = { ok: false, status: 'migration-failed', error: textError(error) };
+        diagnostics.migration = { ok: false, status: migration.status, error: textError(error) };
+      }
+      if (migration.ok === false) {
+        return { ok: false, status: 'migration-failed', error: migration.error || 'v0.2 -> v0.3 迁移失败，未操作项目。', migration };
+      }
+    }
+    return null;
   }
 
   function notConfigured() {
@@ -188,31 +238,65 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   /**
-   * Map a top-level DSH session to its stable vault project. DSH Workspace
-   * membership (workspaceRegistry.sessionIds) wins over cwd heuristics.
-   * Never tracks the vault directory itself.
+   * Decide whether a top-level session is tracked at all and collect an
+   * optional DSH workspace hint. This is tracking/exclusion only: a workspace
+   * hint never creates or selects a project (v0.3 attribution is session-bound).
    */
-  function resolveSessionProject(session, now = new Date()) {
-    if (!base) return null;
-    const sid = session?.header?.id ?? session?.id ?? null;
-    const cwd = typeof session?.header?.cwd === 'string' && session.header.cwd ? session.header.cwd : null;
-    if (!sid) return null;
-    try {
-      const { config } = loadConfig(base);
-      const result = resolveProject({ paths: base, config, workspaces: listDshWorkspaces(), sessionId: sid, cwd, now });
-      if (!result.ok) {
-        diagnostics.lastSkip = { at: nowIso(now), sessionId: sid, cwd, reason: result.reason };
-        return null;
-      }
-      if (!scaffolded.has(result.project.key)) {
-        ensureProjectScaffold(base, result.project, now);
-        scaffolded.add(result.project.key);
-      }
-      return result.project;
-    } catch (error) {
-      reportError('resolve-project', error);
-      return null;
+  function sessionTrackingInfo(session, config, workspaces = [], now = new Date()) {
+    const header = session?.header ?? null;
+    if (!header || isInternalHeader(header)) return { ok: false, reason: 'internal' };
+    const sid = sessionIdOf(session);
+    if (!sid) return { ok: false, reason: 'no-session' };
+    const cwd = typeof header.cwd === 'string' && header.cwd.trim() ? path.resolve(header.cwd) : null;
+    if (cwd && base && isInsideRoot(base.root, cwd)) return { ok: false, reason: 'vault-path' };
+    if ((config?.capture?.excludeSessions ?? []).includes(sid)) return { ok: false, reason: 'excluded-session' };
+    const wsList = Array.isArray(workspaces) ? workspaces : [];
+    let match = wsList.find((ws) => Array.isArray(ws?.sessionIds) && ws.sessionIds.includes(sid)) || null;
+    if (!match && cwd) {
+      const candidates = wsList
+        .filter((ws) => typeof ws?.path === 'string' && ws.path && isInsideRoot(ws.path, cwd))
+        .sort((a, b) => path.resolve(b.path).length - path.resolve(a.path).length);
+      match = candidates[0] || null;
     }
+    let wsId = null;
+    let wsPath = null;
+    let wsTitle = null;
+    if (match) {
+      wsPath = typeof match.path === 'string' && match.path ? path.resolve(match.path) : cwd;
+      wsId = String(match.id ?? ('path:' + toPosix(wsPath ?? '')));
+      wsTitle = match.title || (wsPath ? path.basename(wsPath) : '') || '未命名工作区';
+    } else if (cwd) {
+      wsPath = cwd;
+      wsId = 'path:' + toPosix(cwd);
+      wsTitle = path.basename(cwd) || '未命名工作区';
+    }
+    const tracking = config?.tracking ?? {};
+    if (wsId && (tracking.excludeWorkspaceIds ?? []).map(String).includes(wsId)) return { ok: false, reason: 'excluded-workspace' };
+    const excludedPaths = Array.isArray(tracking.excludePaths) ? tracking.excludePaths : [];
+    if (cwd && excludedPaths.some((p) => typeof p === 'string' && p.trim() && isInsideRoot(path.resolve(p), cwd))) {
+      return { ok: false, reason: 'excluded-path' };
+    }
+    const createdAtRaw = header.createdAt;
+    const createdMs = Date.parse(String(createdAtRaw ?? ''));
+    return {
+      ok: true,
+      sessionId: sid,
+      cwd,
+      workspace: (wsId || wsPath) ? { id: wsId, path: wsPath, title: wsTitle } : null,
+      startedAt: Number.isFinite(createdMs) ? new Date(createdMs).toISOString() : null,
+    };
+  }
+
+  function contextPrep(session) {
+    if (disposed || !base) return null;
+    const header = session?.header;
+    if (!header || isInternalHeader(header)) return null;
+    const now = new Date();
+    const { config } = loadConfig(base);
+    if (config.enabled === false) return null;
+    const info = sessionTrackingInfo(session, config, listDshWorkspaces(), now);
+    if (!info.ok) return null;
+    return { session, sid: info.sessionId, info, config, now };
   }
 
   function activeTurnsForProject(projectKey) {
@@ -232,23 +316,67 @@ export function apply(ctx, rawConfig = {}) {
   // assistant may already have answered). It is a sourced user-role snapshot,
   // not user speech; capture ignores source.kind === 'workspace-keeper'.
   // ---------------------------------------------------------------------
-  function digestContextForAssembly(context) {
-    if (disposed || !base) return '';
-    const session = context?.session ?? null;
-    const header = session?.header;
-    if (!header || isInternalHeader(header)) return '';
-    const sid = sessionIdOf(session);
-    if (!sid) return '';
+  /** Runtime context: unbound sessions get bounded candidates; bound sessions get a short hint. */
+  function routerContextForAssembly(context) {
+    const prep = contextPrep(context?.session ?? null);
+    if (!prep) return '';
+    const { sid, now } = prep;
     try {
-      const config = loadConfig(base).config;
-      if (config.enabled === false) return '';
-      const now = new Date();
-      const project = resolveSessionProject(session, now);
-      if (!project) return '';
-      let binding = currentBindingForSession(base, sid);
-      if (binding && binding.projectKey && binding.projectKey !== project.key) binding = null;
-      const digest = buildTaskDigest(projectPaths(base, project.key), project, { limit: 5, sessionId: sid, binding });
-      if (digest) diagnostics.lastDigestAt = nowIso(now);
+      const registry = loadRegistry(base);
+      const index = loadSessionIndex(base, now);
+      const bound = resolveBoundProject(base, sid, { index, registry, now });
+      if (bound) {
+        const view = projectView(base, bound.project, { counts: false });
+        diagnostics.lastRouterAt = nowIso(now);
+        return [
+          '[workspace-keeper · 当前项目]',
+          '本会话归属项目「' + view.title + '」(' + view.key + ')，status: ' + view.status + '。',
+          view.next ? 'next: ' + truncate(view.next, 180) : '',
+          '项目级工具只操作本项目；不要自动改绑到别的项目。确需切换时必须由用户明确确认并提供原话（推荐直接新开会话）。',
+          '需要续做旧任务时先 workspace_task_get，再 workspace_task_bind；摘要中未列出的任务用 workspace_task_list 查看。',
+        ].filter(Boolean).join('\n');
+      }
+      const candidates = listProjectViews(base, registry, { counts: false })
+        .filter((p) => !p.archivedAt && !p.archivePath)
+        .slice(0, ROUTER_CANDIDATE_LIMIT);
+      const lines = [
+        '[workspace-keeper · 项目路由（先路由，再干活）]',
+        '本会话尚未归属项目。先判断是延续已有项目，还是开启全新项目；cwd/workspace 相同不是归属证据。',
+      ];
+      if (candidates.length) {
+        lines.push('候选（最多 ' + ROUTER_CANDIDATE_LIMIT + ' 个，按最近活动）：');
+        for (const p of candidates) {
+          const bits = [];
+          if (p.goal && p.goal !== '（待补充）') bits.push('目标: ' + truncate(p.goal, 80));
+          if (p.next) bits.push('next: ' + truncate(p.next, 80));
+          const activity = p.lastActivityAt ? String(p.lastActivityAt).slice(0, 10) : '未知';
+          lines.push('- ' + p.key + ' · ' + p.title + ' · ' + p.status + (bits.length ? ' · ' + bits.join('；') : '') + ' · 最近活动 ' + activity);
+        }
+      } else {
+        lines.push('（暂无已登记项目；若用户明确要开始新主题，再用 create。）');
+      }
+      lines.push('候选不够时调用 workspace_project_list 查看。确定后、开始干活前调用 workspace_session_route：');
+      lines.push('- 延续已有：{action:"attach", projectKey:"<上面的 key>", reason:"为什么是延续", evidence:"用户原话"}');
+      lines.push('- 确实全新：{action:"create", title:"...", goal:"可选", reason:"为什么是新项目", evidence:"用户原话"}');
+      lines.push('有歧义就先问用户并保持未归属，绝不猜；未路由回合会写入 session 级 staging，不会丢失。不要自动切换项目。');
+      diagnostics.lastRouterAt = nowIso(now);
+      return lines.join('\n');
+    } catch (error) {
+      reportError('router-context', error);
+      return '';
+    }
+  }
+
+  function digestContextForAssembly(context) {
+    const prep = contextPrep(context?.session ?? null);
+    if (!prep) return '';
+    try {
+      const bound = resolveBoundProject(base, prep.sid, { now: prep.now });
+      if (!bound) return '';
+      let binding = currentBindingForSession(base, prep.sid);
+      if (binding && binding.projectKey && binding.projectKey !== bound.project.key) binding = null;
+      const digest = buildTaskDigest(projectPaths(base, bound.project.key), bound.project, { limit: 5, sessionId: prep.sid, binding });
+      if (digest) diagnostics.lastDigestAt = nowIso(prep.now);
       return digest || '';
     } catch (error) {
       reportError('digest-context', error);
@@ -263,7 +391,7 @@ export function apply(ctx, rawConfig = {}) {
   // ---------------------------------------------------------------------
   function handleSessionEvent(session, event) {
     try {
-      if (!base || disposed || !event || typeof event.type !== 'string' || !HANDLED_EVENTS.has(event.type)) return;
+      if (!base || disposed || migration.ok === false || !event || typeof event.type !== 'string' || !HANDLED_EVENTS.has(event.type)) return;
       const header = session?.header;
       if (!header || isInternalHeader(header)) return;
       const sid = sessionIdOf(session);
@@ -273,24 +401,31 @@ export function apply(ctx, rawConfig = {}) {
       diagnostics.lastEventAt = nowIso(now);
       const { config } = loadConfig(base);
       if (config.enabled === false) return;
-      const project = resolveSessionProject(session, now);
-      if (!project) return;
-      const key = project.key;
-      const pp = projectPaths(base, key);
-      activityByProject.set(key, nowMs);
-      const excluded = Array.isArray(config.capture?.excludeSessions) && config.capture.excludeSessions.includes(sid);
-      const captureOn = config.capture?.enabled !== false && !excluded;
+      const info = sessionTrackingInfo(session, config, listDshWorkspaces(), now);
+      if (!info.ok) {
+        diagnostics.lastSkip = { at: nowIso(now), sessionId: sid, reason: info.reason };
+        return;
+      }
+      try {
+        touchTrackedSession(base, {
+          sessionId: sid, workspace: info.workspace, startedAt: info.startedAt,
+          at: now, countTurn: event.type === 'turn/end', now,
+        });
+      } catch (error) { reportError('touch-session', error); }
+      const bound = resolveBoundProject(base, sid, { now });
+      const boundKey = bound?.project?.key ?? null;
+      const captureOn = config.capture?.enabled !== false;
       const data = event.data ?? {};
       const turnNo = typeof data.turn === 'number' ? data.turn : null;
       const type = event.type;
 
       if (type === 'turn/start') {
-        activeTurns.set(sid, { projectKey: key, turn: turnNo });
+        activeTurns.set(sid, { projectKey: boundKey, pinnedProjectKey: boundKey, turn: turnNo });
         if (captureOn) beginTurn(store, sid, turnNo);
         return;
       }
 
-      if (!activeTurns.has(sid)) activeTurns.set(sid, { projectKey: key, turn: turnNo });
+      if (!activeTurns.has(sid)) activeTurns.set(sid, { projectKey: boundKey, pinnedProjectKey: boundKey, turn: turnNo });
       const entry = activeTurns.get(sid);
       if (turnNo !== null) entry.turn = turnNo;
 
@@ -311,27 +446,43 @@ export function apply(ctx, rawConfig = {}) {
       // off now, so toggling config mid-turn cannot leak stale text.
       activeTurns.delete(sid);
       const capture = finalizeTurn(store, sid, data, config, now);
+      const targetKey = entry.pinnedProjectKey ?? boundKey;
+      let targetProject = null;
+      if (targetKey) {
+        try { targetProject = loadRegistry(base).projects[targetKey] ?? bound?.registry?.projects?.[targetKey] ?? null; } catch { targetProject = null; }
+      }
       let wrote = null;
+      let staged = null;
       if (captureOn && capture) {
-        try {
-          let binding = currentBindingForSession(base, sid);
-          if (binding && binding.projectKey && binding.projectKey !== key) binding = null;
-          wrote = writeCapture(pp, config, sid, capture, now, { taskId: binding?.taskId ?? null });
-        } catch (error) {
-          reportError('write-capture', error);
+        if (targetKey && targetProject) {
+          try {
+            let binding = currentBindingForSession(base, sid);
+            if (binding && binding.projectKey && binding.projectKey !== targetKey) binding = null;
+            wrote = writeCapture(projectPaths(base, targetKey), config, sid, capture, now, { taskId: binding?.taskId ?? null });
+          } catch (error) {
+            reportError('write-capture', error);
+            try { staged = appendStaging(base, sid, capture, now); } catch (stageError) { reportError('stage-capture-after-error', stageError); }
+          }
+        } else {
+          try { staged = appendStaging(base, sid, capture, now); } catch (error) { reportError('stage-capture', error); }
         }
       }
-      try {
-        const state = loadState(pp, now);
-        state.lastActivityAt = nowIso(now);
-        state.lastActivitySessionId = sid;
-        if (wrote) state.totals.turnsCaptured = (Number(state.totals.turnsCaptured) || 0) + 1;
-        saveState(pp, state, now);
-      } catch (error) {
-        reportError('save-state-after-turn', error);
+      if (targetKey && targetProject) {
+        const pp = projectPaths(base, targetKey);
+        activityByProject.set(targetKey, nowMs);
+        try {
+          const state = loadState(pp, now);
+          state.lastActivityAt = nowIso(now);
+          state.lastActivitySessionId = sid;
+          if (wrote) state.totals.turnsCaptured = (Number(state.totals.turnsCaptured) || 0) + 1;
+          saveState(pp, state, now);
+        } catch (error) {
+          reportError('save-state-after-turn', error);
+        }
+        try { touchProject(base, targetKey, now); } catch (error) { reportError('touch-project', error); }
+        if (wrote) schedulePostTurn(targetKey);
       }
-      try { touchProject(base, key, now); } catch (error) { reportError('touch-project', error); }
-      if (wrote) schedulePostTurn(key);
+      if (staged) diagnostics.lastStagingAt = nowIso(now);
     } catch (error) {
       reportError('session-event', error);
     }
@@ -359,14 +510,15 @@ export function apply(ctx, rawConfig = {}) {
   function liveParentForProject(projectKey, now) {
     for (const agent of liveTopAgents()) {
       const session = agent.session ?? { header: headerOfAgent(agent) };
-      const project = resolveSessionProject(session, now);
-      if (project && project.key === projectKey) return agent;
+      const sid = sessionIdOf(session);
+      const bound = resolveBoundProject(base, sid, { now });
+      if (bound && bound.project.key === projectKey) return agent;
     }
     return null;
   }
 
   function evaluateProject(projectKey, { force = false, source = 'timer' } = {}) {
-    if (disposed || !base || !projectKey || runningProjectKey) return null;
+    if (disposed || !base || migration.ok === false || !projectKey || runningProjectKey) return null;
     const now = new Date();
     const nowMs = now.getTime();
     const { config } = loadConfig(base);
@@ -446,8 +598,115 @@ export function apply(ctx, rawConfig = {}) {
     task.then(() => background.delete(task), () => background.delete(task));
   }
 
+  // ---------------------------------------------------------------------
+  // Archive pipeline scheduler (v0.3 #3–#8): independent author -> verifier
+  // -> atomic commit. Shares the global single-flight lock with the curator.
+  // ---------------------------------------------------------------------
+  function startArchiveRun(request, parent, config, now = new Date()) {
+    if (disposed || !base || archiveRunning) return null;
+    if (request.trigger === 'stale-auto') {
+      const runtime = loadRuntime(base, now);
+      const max = Math.max(0, Number(config?.triggers?.maxAutoRunsPerDay ?? 6));
+      if (Number(runtime.autoRunsToday || 0) >= max) {
+        diagnostics.lastArchiveSkip = { at: nowIso(now), requestId: request.requestId, reason: 'daily-limit' };
+        return null;
+      }
+      runtime.autoRunsToday = Number(runtime.autoRunsToday || 0) + 1;
+      runtime.lastAutoAttemptAt = nowIso(now);
+      runtime.lastAutoRunAt = nowIso(now);
+      runtime.lastAutoProject = request.projectKey;
+      try { saveRuntime(base, runtime, now); } catch (error) { reportError('save-runtime', error); }
+    }
+    archiveRunning = {
+      requestId: request.requestId, scope: request.scope, projectKey: request.projectKey,
+      sessionId: request.sessionId ?? null, startedAt: nowIso(now),
+    };
+    diagnostics.lastArchiveStartAt = nowIso(now);
+    const invoke = createSubagentInvoker({ ctx, parent, config });
+    const task = (async () => {
+      try {
+        const outcome = await runArchive({
+          paths: base, request, config, now,
+          invokeAuthor: (p) => invoke({ ...p, label: p.label || 'workspace-keeper-archive-author' }),
+          invokeVerifier: (p) => invoke({ ...p, label: p.label || 'workspace-keeper-archive-verifier' }),
+        });
+        diagnostics.lastArchiveResult = {
+          at: nowIso(new Date()), ok: outcome?.ok === true, status: outcome?.status ?? 'unknown',
+          requestId: request.requestId, runId: outcome?.runId ?? null, scope: request.scope,
+          projectKey: request.projectKey, sessionId: request.sessionId ?? null,
+          archivePath: outcome?.archivePath ?? null, error: outcome?.error ?? null,
+        };
+        if (outcome?.status === 'failed' || (outcome?.ok !== true && outcome?.status !== 'queued')) {
+          reportError('archive-run', new Error((outcome?.status || 'error') + ': ' + (outcome?.error || '')));
+        }
+        return outcome;
+      } catch (error) {
+        reportError('archive-run', error);
+        diagnostics.lastArchiveResult = { at: nowIso(new Date()), ok: false, status: 'exception', requestId: request.requestId, error: textError(error) };
+        return null;
+      } finally {
+        archiveRunning = null;
+      }
+    })();
+    background.add(task);
+    task.then(() => background.delete(task), () => background.delete(task));
+    return task;
+  }
+
+  /** Drain queued archive requests, then evaluate stale sessions (at most one auto start per tick). */
+  function processArchiveQueue(source = 'timer') {
+    if (disposed || !base || migration.ok === false) return null;
+    if (runningProjectKey || archiveRunning) return null;
+    const now = new Date();
+    const { config } = loadConfig(base);
+    if (config.enabled === false) return null;
+    const agents = liveTopAgents();
+    if (!agents.length) return null;
+    const defaultParent = agents[0];
+    let ledger;
+    try { ledger = loadArchiveRequests(base, now); } catch { ledger = { requests: [] }; }
+    const queued = ledger.requests
+      .filter((r) => r.status === 'queued')
+      .sort((a, b) => (Date.parse(String(a.createdAt ?? '')) || 0) - (Date.parse(String(b.createdAt ?? '')) || 0));
+    for (const request of queued) {
+      if (disposed || runningProjectKey || archiveRunning) return null;
+      const parent = liveParentForProject(request.projectKey, now) || defaultParent;
+      const task = startArchiveRun(request, parent, config, now);
+      if (task) return null;
+    }
+    if (runningProjectKey || archiveRunning) return null;
+    if (config.archive?.autoSessionArchive === false) return null;
+    const runtime = loadRuntime(base, now);
+    const maxAuto = Math.max(0, Number(config?.triggers?.maxAutoRunsPerDay ?? 6));
+    if (Number(runtime.autoRunsToday || 0) >= maxAuto) return null;
+    const index = loadSessionIndex(base, now);
+    const sessions = Object.values(index.sessions)
+      .sort((a, b) => (Date.parse(String(a.lastActivityAt ?? '')) || 0) - (Date.parse(String(b.lastActivityAt ?? '')) || 0));
+    for (const record of sessions) {
+      if (disposed || runningProjectKey || archiveRunning) break;
+      const eligibility = autoArchiveEligibility({ index, record, config, now });
+      if (!eligibility.eligible) continue;
+      if (activeTurns.has(record.sessionId)) continue;
+      if (activeRequestFor(base, { scope: 'session', projectKey: record.activeProjectKey, sessionId: record.sessionId }, now)) continue;
+      const parent = liveParentForProject(record.activeProjectKey, now) || defaultParent;
+      const created = createArchiveRequest({
+        paths: base, config, scope: 'session', projectKey: record.activeProjectKey, sessionId: record.sessionId,
+        reason: autoArchiveReason(record, config), trigger: 'stale-auto', actor: 'auto', now, skipReasonValidation: true,
+      });
+      if (!created.ok) {
+        diagnostics.lastArchiveSkip = { at: nowIso(now), sessionId: record.sessionId, reason: created.status, error: created.error ?? null };
+        continue;
+      }
+      if (created.duplicate) continue;
+      const task = startArchiveRun(created.request, parent, config, now);
+      if (!task) diagnostics.lastArchiveSkip = { at: nowIso(now), sessionId: record.sessionId, reason: 'budget-or-lock' };
+      break;
+    }
+    return null;
+  }
+
   function sweepLive(source = 'timer') {
-    if (disposed || !base || runningProjectKey) return;
+    if (disposed || !base || migration.ok === false || runningProjectKey) return;
     const agents = liveTopAgents();
     const liveIds = new Set(agents.map((agent) => sessionIdOf(agent.session ?? { header: headerOfAgent(agent) })).filter(Boolean));
     for (const sid of Array.from(activeTurns.keys())) if (!liveIds.has(sid)) activeTurns.delete(sid);
@@ -455,11 +714,12 @@ export function apply(ctx, rawConfig = {}) {
     const keys = new Set();
     for (const agent of agents) {
       const session = agent.session ?? { header: headerOfAgent(agent) };
-      const project = resolveSessionProject(session, now);
-      if (project) keys.add(project.key);
+      const bound = resolveBoundProject(base, sessionIdOf(session), { now });
+      if (bound) keys.add(bound.project.key);
     }
     if (keys.size === 0) {
       diagnostics.lastSweepAt = nowIso(new Date());
+      try { processArchiveQueue(source); } catch (error) { reportError('archive-sweep', error); }
       return;
     }
     // Fairness: the project with the oldest pending turn gets the next run.
@@ -490,6 +750,7 @@ export function apply(ctx, rawConfig = {}) {
       if (runningProjectKey) break;
       if (disposed) break;
     }
+    try { processArchiveQueue(source); } catch (error) { reportError('archive-sweep', error); }
     diagnostics.lastSweepAt = nowIso(new Date());
   }
 
@@ -571,14 +832,19 @@ export function apply(ctx, rawConfig = {}) {
     if (!base) {
       return { ok: false, schema: 'dsh-workspace/status/v2', at: nowIso(new Date()), status: 'not-configured', plugin: { name, version: PLUGIN_VERSION }, error: vault.error ?? null, hint: notConfigured().hint };
     }
+    const blocked = ensureReady();
+    if (blocked) return { ...blocked, schema: 'dsh-workspace/status/v2', at: nowIso(new Date()), plugin: { name, version: PLUGIN_VERSION } };
     const now = new Date();
     const { config, warnings } = loadConfig(base);
     const registry = loadRegistry(base);
+    const sessionIndex = loadSessionIndex(base, now);
     const projects = listProjects(registry);
     const entries = [];
     const allPending = [];
     for (const project of projects) {
       const pp = projectPaths(base, project.key);
+      const view = projectView(base, project);
+      const sessions = sessionsForProject(sessionIndex, project.key).map(sessionView);
       const pending = readPending(pp);
       allPending.push(...pending);
       const ps = pendingSummary(pending, now.getTime());
@@ -586,12 +852,18 @@ export function apply(ctx, rawConfig = {}) {
       const health = computeHealth(pp, config, pending, now);
       entries.push({
         key: project.key,
-        title: project.title ?? project.key,
-        status: project.status ?? 'active',
+        title: view.title,
+        status: view.status,
+        goal: view.goal,
+        next: view.next,
+        legacy: view.legacy,
+        createdBy: view.createdBy,
         workspaceIds: project.workspaceIds ?? [],
         paths: project.paths ?? [],
         createdAt: project.createdAt ?? null,
-        lastActivityAt: project.lastActivityAt ?? null,
+        updatedAt: view.updatedAt ?? null,
+        lastActivityAt: view.lastActivityAt ?? null,
+        sessions,
         pending: {
           ...ps,
           items: pending.slice(0, 20).map((item) => ({
@@ -611,6 +883,8 @@ export function apply(ctx, rawConfig = {}) {
     const ps = pendingSummary(allPending, now.getTime());
     const runtime = loadRuntime(base, now);
     const lockRaw = readJson(base.lockFile, null);
+    const allSessions = Object.values(sessionIndex.sessions).map(sessionView);
+    const unrouted = unroutedSessions(sessionIndex).map(sessionView);
     let active = 0;
     for (const e of entries) active += activeTurnsForProject(e.key);
     let autoRunsToday = 0;
@@ -626,11 +900,31 @@ export function apply(ctx, rawConfig = {}) {
       config,
       configWarnings: warnings,
       projects: entries,
+      registry: { schema: registry.schema, version: registry.version, migratedAt: registry.migration?.migratedAt ?? null },
+      sessions: {
+        total: allSessions.length,
+        open: allSessions.filter((s) => s.status === 'open').length,
+        archived: allSessions.filter((s) => s.status === 'archived').length,
+        routed: allSessions.filter((s) => s.activeProjectKey).length,
+        unrouted: unrouted.length,
+        crossProject: allSessions.filter((s) => s.crossProject).length,
+        unroutedList: unrouted,
+      },
+      staging: stagingSummary(base),
+      migration: {
+        ok: migration.ok !== false,
+        status: migration.status ?? null,
+        fromVersion: migration.fromVersion ?? null,
+        backupDir: registry.migration?.backupDir ?? migration.backupDir ?? null,
+        error: migration.error ?? null,
+      },
       totals: {
         projects: entries.length,
         pendingCount: allPending.length,
         oldestPendingMinutes: ps.oldestMinutes,
         projectsWithPending: entries.filter((e) => e.pending.count > 0).length,
+        unroutedSessions: unrouted.length,
+        stagingItems: stagingSummary(base).items,
       },
       auto: {
         enabled: config.enabled !== false && config.triggers?.auto === true,
@@ -644,12 +938,21 @@ export function apply(ctx, rawConfig = {}) {
         runtime,
       },
       lock: lockRaw ? { runId: lockRaw.runId ?? null, trigger: lockRaw.trigger ?? null, startedAt: lockRaw.startedAt ?? null, expiresAt: lockRaw.expiresAt ?? null } : null,
+      archive: {
+        running: archiveRunning ? { ...archiveRunning } : null,
+        lastStartAt: diagnostics.lastArchiveStartAt ?? null,
+        lastResult: diagnostics.lastArchiveResult ?? null,
+        lastSkip: diagnostics.lastArchiveSkip ?? null,
+        recentRequests: recentArchiveRequests(base, 10, now).map(requestView),
+      },
       mnemon: detectMnemon(config, process.env),
       diagnostics,
     };
   }
 
   function buildHealth(args = {}, exec = null) {
+    const blocked = ensureReady();
+    if (blocked) return blocked;
     const now = new Date();
     const { config } = loadConfig(base);
     const scope = args?.scope === 'project' ? 'project' : 'global';
@@ -657,9 +960,13 @@ export function apply(ctx, rawConfig = {}) {
       const registry = loadRegistry(base);
       let project = null;
       if (typeof args?.project === 'string' && args.project.trim()) project = findProject(registry, args.project.trim());
-      if (!project && exec?.agent?.session?.header?.cwd) project = resolveSessionProject(exec.agent.session, now);
+      if (!project && exec) {
+        const sid = sessionIdOf(sessionOfExec(exec));
+        const bound = resolveBoundProject(base, sid, { now, registry });
+        if (bound) project = bound.project;
+      }
       if (!project) {
-        return { ok: false, status: 'project-not-found', error: '找不到项目；请提供 project，或在已跟踪工作区的会话中调用。可用项目：' + (listProjects(registry).map((p) => p.key).join(', ') || '（暂无）') };
+        return { ok: false, status: 'project-not-found', error: '找不到项目；请提供 project，或先在当前会话 workspace_session_route 归属项目。可用项目：' + (listProjects(registry).map((p) => p.key).join(', ') || '（暂无）') };
       }
       const pp = projectPaths(base, project.key);
       const pending = readPending(pp);
@@ -686,6 +993,258 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   // ---------------------------------------------------------------------
+  // Board (sidebar) + archive HTTP API (v0.3 #7/#8)
+  // ---------------------------------------------------------------------
+  function requestView(r) {
+    return {
+      requestId: r.requestId, scope: r.scope, projectKey: r.projectKey, sessionId: r.sessionId ?? null,
+      reason: r.reason, trigger: r.trigger, actor: r.actor, outcome: r.outcome ?? null,
+      status: r.status, createdAt: r.createdAt, updatedAt: r.updatedAt,
+      startedAt: r.startedAt ?? null, finishedAt: r.finishedAt ?? null,
+      runId: r.runId ?? null, archivePath: r.archivePath ?? null, error: r.error ?? null,
+    };
+  }
+
+  function buildBoard(now = new Date()) {
+    if (!base) return notConfigured();
+    const blocked = ensureReady();
+    if (blocked) return blocked;
+    const { config } = loadConfig(base);
+    const registry = loadRegistry(base);
+    const sessionIndex = loadSessionIndex(base, now);
+    const ledger = loadArchiveRequests(base, now);
+    const activeReq = (scope, projectKey, sessionId = null) => ledger.requests.find((r) =>
+      ['queued', 'running', 'verifying'].includes(r.status)
+      && r.scope === scope && r.projectKey === projectKey
+      && (scope === 'project' || r.sessionId === sessionId)) ?? null;
+    const views = listProjectViews(base, registry, { counts: true });
+    const projects = views.map((view) => {
+      const project = registry.projects[view.key];
+      const sessions = sessionsForProject(sessionIndex, view.key).map((record) => {
+        const life = sessionLifecycle(record, config, now);
+        const req = activeReq('session', view.key, record.sessionId);
+        return {
+          ...sessionView(record),
+          lifecycle: life,
+          laterSessions: laterSessionsFor(sessionIndex, record, config).map((s) => s.sessionId),
+          archiveRequest: req ? requestView(req) : null,
+          archiveTarget: !life.archived && !req
+            ? plannedArchiveDir(base, { scope: 'session', projectKey: view.key, sessionId: record.sessionId, now }).relFile
+            : (record.archive?.archivePath ?? null),
+        };
+      });
+      const projectReq = activeReq('project', view.key, null);
+      const archiveState = project?.archive && typeof project.archive === 'object'
+        ? (project.archive.state ?? 'none')
+        : (project?.archivedAt ? 'archived' : 'none');
+      return {
+        ...view,
+        archiveState,
+        archiveError: project?.archive?.error ?? null,
+        archiveRequest: projectReq ? requestView(projectReq) : null,
+        archiveTarget: !isProjectArchived(project) && !projectReq
+          ? plannedArchiveDir(base, { scope: 'project', projectKey: view.key, now }).relFile
+          : (project?.archivePath ?? null),
+        sessions,
+      };
+    });
+    const unrouted = unroutedSessions(sessionIndex).map((record) => ({
+      ...sessionView(record),
+      lifecycle: sessionLifecycle(record, config, now),
+    }));
+    const recentRequests = ledger.requests.slice(-20).reverse().map(requestView);
+    return {
+      ok: true,
+      schema: 'dsh-workspace/board/v1',
+      generatedAt: nowIso(now),
+      summary: {
+        projects: projects.length,
+        activeProjects: projects.filter((p) => p.status !== 'done' && p.archiveState !== 'archived' && !p.archivedAt).length,
+        archivedProjects: projects.filter((p) => p.archiveState === 'archived' || Boolean(p.archivedAt)).length,
+        openSessions: projects.reduce((n, p) => n + p.sessions.filter((s) => s.lifecycle.archived === false).length, 0),
+        archivedSessions: projects.reduce((n, p) => n + p.sessions.filter((s) => s.lifecycle.archived === true).length, 0),
+        unrouted: unrouted.length,
+        pendingArchiveRequests: ledger.requests.filter((r) => ['queued', 'running', 'verifying'].includes(r.status)).length,
+        running: archiveRunning ? { ...archiveRunning } : null,
+        auto: {
+          enabled: config.enabled !== false,
+          running: runningProjectKey !== null,
+          runningProjectKey,
+          archiveRunning: Boolean(archiveRunning),
+        },
+      },
+      projects,
+      unrouted,
+      recentRequests,
+    };
+  }
+
+  function hostIsLoopback(host) {
+    const h = String(host ?? '').trim().toLowerCase();
+    if (!h) return false;
+    if (h.startsWith('[')) {
+      const end = h.indexOf(']');
+      const name = end > 0 ? h.slice(1, end) : '';
+      return name === '::1' || name === '0:0:0:0:0:0:0:1';
+    }
+    const name = h.split(':')[0];
+    return name === 'localhost' || name === '127.0.0.1' || name === '0.0.0.0' || /^127\./.test(name);
+  }
+
+  /** Loopback / same-origin fence matching dsh-ide-git: reject cross-site browser calls. */
+  function isTrustedRequest(req) {
+    const headers = req?.headers ?? {};
+    const host = String(headers.host ?? '').trim();
+    if (hostIsLoopback(host)) return true;
+    const site = String(headers['sec-fetch-site'] ?? '').trim().toLowerCase();
+    if (site === 'same-origin' || site === 'same-site') return true;
+    for (const raw of [headers.origin, headers.referer]) {
+      if (!raw) continue;
+      try {
+        const u = new URL(String(raw));
+        if (host && u.host.toLowerCase() === host.toLowerCase()) return true;
+      } catch { /* ignore malformed */ }
+    }
+    return false;
+  }
+
+  function sendJson(res, statusCode, payload) {
+    const body = JSON.stringify(payload);
+    res.statusCode = statusCode;
+    res.setHeader('content-type', 'application/json; charset=utf-8');
+    res.setHeader('cache-control', 'no-store');
+    res.setHeader('content-length', String(Buffer.byteLength(body)));
+    res.end(body);
+  }
+
+  function readJsonBody(req, limit = 1 << 20) {
+    return new Promise((resolve, reject) => {
+      let size = 0;
+      const chunks = [];
+      req.on('data', (chunk) => {
+        size += chunk.length;
+        if (size > limit) { reject(new Error('请求体过大')); try { req.destroy?.(); } catch { /* ignore */ } return; }
+        chunks.push(chunk);
+      });
+      req.on('end', () => {
+        if (!chunks.length) { resolve({}); return; }
+        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+        catch { reject(new Error('请求体不是合法 JSON')); }
+      });
+      req.on('error', reject);
+    });
+  }
+
+  async function handleApiHttp(req, res, pathname) {
+    try {
+      if (!isTrustedRequest(req)) return sendJson(res, 403, { ok: false, status: 'forbidden', error: '只允许本机同源请求。' });
+      const method = String(req?.method ?? 'GET').toUpperCase();
+      if (pathname === API_BASE + '/board') {
+        if (method !== 'GET') return sendJson(res, 405, { ok: false, status: 'method-not-allowed', error: 'GET only' });
+        const board = buildBoard();
+        if (board?.ok !== true) return sendJson(res, board?.status === 'not-configured' ? 503 : 500, board);
+        return sendJson(res, 200, board);
+      }
+      if (pathname === API_BASE + '/archive-status') {
+        if (method !== 'GET') return sendJson(res, 405, { ok: false, status: 'method-not-allowed', error: 'GET only' });
+        const now = new Date();
+        const requests = base ? recentArchiveRequests(base, 20, now) : [];
+        return sendJson(res, 200, {
+          ok: true, schema: 'dsh-workspace/archive-status/v1', at: nowIso(now),
+          running: archiveRunning ? { ...archiveRunning } : null,
+          requests: requests.map(requestView),
+        });
+      }
+      if (pathname === API_BASE + '/archive') {
+        if (method !== 'POST') return sendJson(res, 405, { ok: false, status: 'method-not-allowed', error: 'POST only' });
+        if (!base) return sendJson(res, 503, notConfigured());
+        const blocked = ensureReady();
+        if (blocked) return sendJson(res, 503, blocked);
+        const { config } = loadConfig(base);
+        if (config.enabled === false) return sendJson(res, 403, { ok: false, status: 'disabled', error: 'vault 已停用。' });
+        let body;
+        try { body = await readJsonBody(req); } catch (error) { return sendJson(res, 400, { ok: false, status: 'invalid-body', error: textError(error) }); }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) return sendJson(res, 400, { ok: false, status: 'invalid-body', error: '请求体必须是 JSON 对象。' });
+        const scope = body.scope === 'session' ? 'session' : (body.scope === 'project' ? 'project' : null);
+        if (!scope) return sendJson(res, 400, { ok: false, status: 'invalid-scope', error: 'scope 必须是 session 或 project。' });
+        const projectKey = typeof body.projectKey === 'string' ? body.projectKey.trim() : '';
+        const sessionId = scope === 'session' && typeof body.sessionId === 'string' ? body.sessionId.trim() : null;
+        const now = new Date();
+        const registry = loadRegistry(base);
+        const project = registry.projects[projectKey];
+        if (!project) return sendJson(res, 404, { ok: false, status: 'project-not-found', error: '找不到项目：' + (projectKey || '（空）') });
+        if (scope === 'session') {
+          if (!sessionId) return sendJson(res, 400, { ok: false, status: 'invalid-session', error: 'scope=session 必须提供 sessionId。' });
+          const index = loadSessionIndex(base, now);
+          const session = index.sessions[sessionId];
+          if (!session) return sendJson(res, 404, { ok: false, status: 'session-not-found', error: '找不到会话：' + sessionId });
+          if (session.activeProjectKey !== projectKey) return sendJson(res, 409, { ok: false, status: 'session-not-bound', error: '会话未归属该项目。' });
+          if (isSessionArchived(session)) return sendJson(res, 409, { ok: false, status: 'already-archived', error: '会话已归档。', archivePath: session.archive?.archivePath ?? null });
+          if (activeTurns.has(sessionId)) return sendJson(res, 409, { ok: false, status: 'turn-active', error: '该会话正在执行回合，结束后再归档。' });
+        } else {
+          if (isProjectArchived(project)) return sendJson(res, 409, { ok: false, status: 'already-archived', error: '项目已归档。', archivePath: project.archivePath ?? null });
+          if (activeTurnsForProject(projectKey) > 0) return sendJson(res, 409, { ok: false, status: 'turn-active', error: '该项目有正在执行的回合，结束后再归档。' });
+        }
+        const created = createArchiveRequest({
+          paths: base, config, scope, projectKey, sessionId,
+          reason: body.reason, trigger: 'sidebar', actor: 'sidebar',
+          outcome: scope === 'project' ? (body.outcome ?? 'completed') : null, now,
+        });
+        if (!created.ok) {
+          const code = ['invalid-reason', 'invalid-outcome'].includes(created.status) ? 400
+            : (['project-not-found', 'session-not-found'].includes(created.status) ? 404 : 409);
+          return sendJson(res, code, created);
+        }
+        if (created.duplicate) {
+          return sendJson(res, 200, { ok: true, duplicate: true, request: requestView(created.request), message: '已有进行中的归档请求，不会重复启动。' });
+        }
+        let started = false;
+        const parent = liveParentForProject(projectKey, now) || liveTopAgents()[0] || null;
+        if (parent && !runningProjectKey && !archiveRunning) {
+          started = Boolean(startArchiveRun(created.request, parent, config, now));
+        }
+        const latest = loadArchiveRequests(base, new Date()).requests.find((r) => r.requestId === created.request.requestId) ?? created.request;
+        return sendJson(res, 200, {
+          ok: true, duplicate: false, started, request: requestView(latest),
+          message: started ? '已启动归档流水线。' : '请求已排队；有可用会话且空闲时会自动处理。',
+        });
+      }
+      return sendJson(res, 404, { ok: false, status: 'not-found', error: '未知 API 路径。' });
+    } catch (error) {
+      reportError('http-api', error);
+      try { sendJson(res, 500, { ok: false, status: 'error', error: textError(error) }); } catch { /* ignore */ }
+    }
+  }
+
+  function attachHttpRoutes(scopedCtx) {
+    if (disposed) return;
+    let ws = null;
+    try { ws = typeof scopedCtx?.get === 'function' ? scopedCtx.get('webServer') : null; } catch { ws = null; }
+    if (!ws) { try { ws = scopedCtx?.webServer ?? null; } catch { ws = null; } }
+    if (!ws || typeof ws.register !== 'function') return;
+    const handler = (req, res) => {
+      let pathname = '/';
+      try { pathname = new URL(String(req?.url ?? '/'), 'http://dsh.local').pathname; }
+      catch { pathname = String(req?.url ?? '/').split('?')[0]; }
+      return handleApiHttp(req, res, pathname);
+    };
+    try {
+      const off = ws.register({ kind: 'prefix', path: API_BASE, handler, auth: 'anonymous' });
+      if (typeof off === 'function') httpDisposers.push(off);
+    } catch (error) { reportError('http-register', error); }
+  }
+
+  function setupHttp() {
+    if (typeof ctx.inject === 'function') {
+      try {
+        ctx.inject(['webServer'], (scoped) => attachHttpRoutes(scoped ?? ctx));
+        return;
+      } catch (error) { reportError('http-inject', error); }
+    }
+    attachHttpRoutes(ctx);
+  }
+
+  // ---------------------------------------------------------------------
   // Tool helpers
   // ---------------------------------------------------------------------
   function isSubagentCaller(exec) {
@@ -696,23 +1255,39 @@ export function apply(ctx, rawConfig = {}) {
     return listProjects(registry).map((p) => p.key).join(', ') || '（暂无）';
   }
 
+  function boundContextForExec(exec) {
+    const sid = sessionIdOf(sessionOfExec(exec));
+    if (!sid) return { ok: false, status: 'no-session', error: '当前工具调用缺少会话 id，无法确定所属项目。' };
+    const bound = resolveBoundProject(base, sid);
+    if (!bound) {
+      return {
+        ok: false, status: 'not-routed',
+        error: '当前会话尚未归属任何项目。先调用 workspace_project_list 看候选，再用 workspace_session_route 明确 attach 或 create；有歧义先问用户。',
+      };
+    }
+    return { ok: true, project: bound.project, session: bound.session, registry: bound.registry };
+  }
+
   function resolveProjectArg(args, exec) {
-    const registry = loadRegistry(base);
+    const bound = boundContextForExec(exec);
+    if (!bound.ok) return bound;
     const refRaw = typeof args?.project === 'string' && args.project.trim()
       ? args.project.trim()
       : (typeof args?.root === 'string' && args.root.trim() ? args.root.trim() : '');
-    if (refRaw) {
-      let project = findProject(registry, refRaw);
-      if (!project) { try { project = findProject(registry, path.resolve(refRaw)); } catch { /* ignore */ } }
-      if (project) return { ok: true, project };
-      return { ok: false, status: 'project-not-found', error: '找不到 project：' + refRaw + '。可用：' + knownProjectKeys(registry) };
+    if (!refRaw) return { ok: true, project: bound.project, session: bound.session };
+    let project = findProject(bound.registry, refRaw);
+    if (!project) { try { project = findProject(bound.registry, path.resolve(refRaw)); } catch { /* ignore */ } }
+    if (!project) {
+      return { ok: false, status: 'project-not-found', error: '找不到 project：' + refRaw + '。可用：' + knownProjectKeys(bound.registry) };
     }
-    const session = exec?.agent?.session;
-    if (session?.header?.cwd) {
-      const project = resolveSessionProject(session, new Date());
-      if (project) return { ok: true, project };
+    if (project.key !== bound.project.key) {
+      return {
+        ok: false, status: 'project-mismatch',
+        error: '当前会话归属项目 ' + bound.project.key + '，项目级工具不能操作 ' + project.key + '；不自动改绑。请新开会话，或由用户明确确认切换。',
+        boundProjectKey: bound.project.key, requestedProjectKey: project.key,
+      };
     }
-    return { ok: false, status: 'no-project', error: '未指定 project，且当前会话 cwd 不属于任何已跟踪工作区。可用：' + knownProjectKeys(registry) };
+    return { ok: true, project: bound.project, session: bound.session };
   }
 
   function taskView(task) {
@@ -774,8 +1349,88 @@ export function apply(ctx, rawConfig = {}) {
       },
     },
     {
+      name: 'workspace_project_list',
+      description: '只读：列出 vault 里的逻辑项目（projectKey、title、status、goal、next、最近活动、open 任务数、pending 数、legacy 标记与当前会话归属）。路由拿不准时用它多看几个候选；不因 cwd 相同而推断归属。',
+      parameters: {
+        type: 'object',
+        properties: {
+          includeArchived: { type: 'boolean', description: '可选，默认 false；true 时也列出已归档项目。' },
+        },
+        additionalProperties: false,
+      },
+      output,
+      async execute(args, exec) {
+        try {
+          if (!base) return notConfigured();
+          const blocked = ensureReady();
+          if (blocked) return blocked;
+          const now = new Date();
+          const registry = loadRegistry(base);
+          const all = listProjectViews(base, registry);
+          const projects = args?.includeArchived === true ? all : all.filter((p) => !p.archivedAt && !p.archivePath);
+          const sid = sessionIdOf(sessionOfExec(exec));
+          const bound = sid ? resolveBoundProject(base, sid, { now, registry }) : null;
+          return {
+            ok: true, schema: 'dsh-workspace/projects/v3', at: nowIso(now),
+            count: projects.length, projects,
+            current: bound ? { projectKey: bound.project.key, sessionId: sid } : null,
+            hint: '这只是候选清单，不是归属结论。延续旧项目用 attach，确为全新主题用 create；有歧义先问用户。',
+          };
+        } catch (error) { return { ok: false, status: 'error', error: textError(error) }; }
+      },
+    },
+    {
+      name: 'workspace_session_route',
+      description: '明确把当前顶层会话归属到一个逻辑项目：action=attach 已有项目，或 action=create 新建项目（创建时 title 必填、goal 可选）。reason 必填；create 必须避免同名/近似标题。已归属会话默认拒绝改绑（SESSION_ALREADY_BOUND）；只有用户明确要求切换时才可带 userConfirmed=true + userQuote 原话，session 会标 crossProject，旧日志保留。只允许顶层会话调用。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['attach', 'create'], description: 'attach=延续已有项目；create=创建并绑定全新项目。' },
+          projectKey: { type: 'string', description: 'attach 必填：目标 projectKey（来自项目清单/候选）。' },
+          title: { type: 'string', description: 'create 必填：简洁的项目标题。' },
+          goal: { type: 'string', description: 'create 可选：一句话项目目标。' },
+          reason: { type: 'string', description: '必填：为什么判断为延续或新建（写入 routing 账本与证据）。' },
+          evidence: { type: 'string', description: '可选但建议：支持判断的用户原话摘录（写入项目创建理由，脱敏截断）。' },
+          userConfirmed: { type: 'boolean', description: '仅显式 switch 时 true：用户明确确认从当前项目切到另一个项目。默认 false，不能自动改绑。' },
+          userQuote: { type: 'string', description: '显式 switch 必填：用户确认切换的原话摘录。' },
+        },
+        required: ['action', 'reason'],
+        additionalProperties: false,
+      },
+      output,
+      async execute(args, exec) {
+        try {
+          if (!base) return notConfigured();
+          const blocked = ensureReady();
+          if (blocked) return blocked;
+          if (isSubagentCaller(exec)) return { ok: false, status: 'forbidden', error: 'curator/子代理不得调用 workspace_session_route。' };
+          const session = sessionOfExec(exec);
+          if (!session) return { ok: false, status: 'error', error: '当前工具调用没有可用的主会话 agent。' };
+          const sid = sessionIdOf(session);
+          if (!sid) return { ok: false, status: 'invalid-session', error: '当前工具调用缺少会话 id。' };
+          const now = new Date();
+          const { config } = loadConfig(base);
+          if (config.enabled === false) return { ok: false, status: 'disabled', error: 'vault 已停用（enabled=false），不能路由。' };
+          const info = sessionTrackingInfo(session, config, listDshWorkspaces(), now);
+          if (!info.ok) return { ok: false, status: 'untracked-session', reason: info.reason, error: '当前会话不被跟踪（' + info.reason + '），不能归属项目。' };
+          const result = routeSession({
+            paths: base, config, sessionId: sid, workspace: info.workspace,
+            action: args?.action, projectKey: args?.projectKey, title: args?.title, goal: args?.goal,
+            reason: args?.reason, evidence: args?.evidence, userConfirmed: args?.userConfirmed,
+            userQuote: args?.userQuote, now,
+          });
+          if (result.ok) {
+            diagnostics.lastRouteAt = nowIso(now);
+            const entry = activeTurns.get(sid);
+            if (entry) entry.projectKey = result.project.key;
+          }
+          return result;
+        } catch (error) { return { ok: false, status: 'error', error: textError(error) }; }
+      },
+    },
+    {
       name: 'workspace_keeper_run',
-      description: '手动整理某个已跟踪项目：启动静默 curator 子代理（不打扰主对话），由它消费 pending、更新主题/项目/协作/任务并按规则归档。默认 wait=true；wait=false 立即返回 started。手动不受 auto/cooldown/每日上限限制；同一时刻只允许一轮（busy）。project 可省略，默认当前会话映射的项目。',
+      description: '手动整理当前会话归属的项目：启动静默 curator 子代理（不打扰主对话），由它消费 pending、更新主题/项目/协作/任务。默认 wait=true；wait=false 立即返回 started。手动不受 auto/cooldown/每日上限限制；同一时刻只允许一轮（busy）。project 可省略，默认当前会话归属的项目；未路由或 target 不一致会拒绝。归档不走 curator：用 workspace_session_close / workspace_project_close 或看板。',
       parameters: {
         type: 'object',
         properties: {
@@ -790,6 +1445,8 @@ export function apply(ctx, rawConfig = {}) {
       async execute(args, exec) {
         try {
           if (!base) return notConfigured();
+          const blocked = ensureReady();
+          if (blocked) return blocked;
           if (isSubagentCaller(exec)) return { ok: false, status: 'forbidden', error: 'curator/子代理不得调用 workspace_keeper_run（防递归）。' };
           if (!exec?.agent) return { ok: false, status: 'error', error: '当前工具调用没有可用的主会话 agent，无法启动 curator。' };
           if (runningProjectKey) return { ok: false, status: 'busy', runningProject: runningProjectKey, error: '已有一轮整理在运行（全局单飞）；请稍后再试，或看 workspace_keeper_status。' };
@@ -826,11 +1483,11 @@ export function apply(ctx, rawConfig = {}) {
     },
     {
       name: 'workspace_task_list',
-      description: '只读：列出某个项目的跨会话任务（id/title/status/next/updated 等）。project 可省略（用当前会话项目）；status 可传 open 或 active/waiting/blocked/paused/done/abandoned。',
+      description: '只读：列出当前会话归属项目的跨会话任务（id/title/status/next/updated 等）。project 可省略（用当前会话归属项目）；若给出则必须与归属项目一致。未归属会被拒绝（先 workspace_session_route）；status 可传 open 或 active/waiting/blocked/paused/done/abandoned。',
       parameters: {
         type: 'object',
         properties: {
-          project: { type: 'string', description: '可选：项目 key/路径/标题；省略时用当前会话项目。' },
+          project: { type: 'string', description: '可选：项目 key/路径/标题；必须等于当前会话归属项目。' },
           status: { type: 'string', description: '可选：open（所有未关闭）或某个任务状态。' },
         },
         additionalProperties: false,
@@ -839,6 +1496,8 @@ export function apply(ctx, rawConfig = {}) {
       async execute(args, exec) {
         try {
           if (!base) return notConfigured();
+          const blocked = ensureReady();
+          if (blocked) return blocked;
           const resolved = resolveProjectArg(args ?? {}, exec);
           if (!resolved.ok) return resolved;
           const project = resolved.project;
@@ -860,12 +1519,12 @@ export function apply(ctx, rawConfig = {}) {
     },
     {
       name: 'workspace_task_get',
-      description: '只读：读取一个跨会话任务的 frontmatter 摘要与完整 Markdown 正文（含进展轨迹/决定/来源）。先 get，再决定是否 workspace_task_bind 续做。',
+      description: '只读：读取当前会话归属项目中一个跨会话任务的 frontmatter 摘要与完整 Markdown 正文（含进展轨迹/决定/来源）。先 get，再决定是否 workspace_task_bind 续做；未归属或跨项目会被拒绝。',
       parameters: {
         type: 'object',
         properties: {
           taskId: { type: 'string', description: '任务 id，如 T-20261220-abcd。' },
-          project: { type: 'string', description: '可选：项目 key/路径/标题；省略时在所有项目中按 taskId 查找。' },
+          project: { type: 'string', description: '可选：项目 key/路径/标题；必须等于当前会话归属项目。' },
         },
         required: ['taskId'],
         additionalProperties: false,
@@ -874,16 +1533,13 @@ export function apply(ctx, rawConfig = {}) {
       async execute(args, exec) {
         try {
           if (!base) return notConfigured();
+          const blocked = ensureReady();
+          if (blocked) return blocked;
           const taskId = typeof args?.taskId === 'string' ? args.taskId.trim() : '';
           if (!taskId) return { ok: false, status: 'invalid-task-id', error: 'taskId 必填。' };
-          let found = null;
-          if (typeof args?.project === 'string' && args.project.trim()) {
-            const resolved = resolveProjectArg(args, exec);
-            if (!resolved.ok) return resolved;
-            found = findTask(base, taskId, resolved.project.key);
-          } else {
-            found = findTask(base, taskId, null);
-          }
+          const resolved = resolveProjectArg(args ?? {}, exec);
+          if (!resolved.ok) return resolved;
+          const found = findTask(base, taskId, resolved.project.key);
           if (!found) return { ok: false, status: 'not-found', error: '找不到任务：' + taskId };
           const project = taskContextFor(found);
           const content = fs.readFileSync(found.task.abs, 'utf8');
@@ -900,12 +1556,12 @@ export function apply(ctx, rawConfig = {}) {
     },
     {
       name: 'workspace_task_bind',
-      description: '把当前会话绑定到一个已有跨会话任务（从本轮起生效，直至改绑）：写入 bindings.jsonl，之后回合的摘录会带上 taskId；不修改任务文件。用户说“继续 T-…”时用。只允许顶层会话调用。',
+      description: '把当前会话绑定到其归属项目中的一个已有跨会话任务（从本轮起生效，直至改绑）：写入 bindings.jsonl，之后回合的摘录会带上 taskId；不修改任务文件。当前会话未路由或任务属于别的项目会被拒绝。用户说“继续 T-…”时用。只允许顶层会话调用。',
       parameters: {
         type: 'object',
         properties: {
           taskId: { type: 'string', description: '要续做的任务 id。' },
-          project: { type: 'string', description: '可选：项目 key/路径/标题；省略时在所有项目查找。' },
+          project: { type: 'string', description: '可选：项目 key/路径/标题；必须等于当前会话归属项目。' },
           note: { type: 'string', description: '可选：为什么绑定（记入 binding）。' },
         },
         required: ['taskId'],
@@ -915,20 +1571,17 @@ export function apply(ctx, rawConfig = {}) {
       async execute(args, exec) {
         try {
           if (!base) return notConfigured();
+          const blocked = ensureReady();
+          if (blocked) return blocked;
           if (isSubagentCaller(exec)) return { ok: false, status: 'forbidden', error: 'curator/子代理不得调用 workspace_task_bind。' };
           const session = sessionOfExec(exec);
           const sid = sessionIdOf(session);
           if (!sid) return { ok: false, status: 'error', error: '当前工具调用缺少会话 id。' };
           const taskId = typeof args?.taskId === 'string' ? args.taskId.trim() : '';
           if (!taskId) return { ok: false, status: 'invalid-task-id', error: 'taskId 必填。' };
-          let found = null;
-          if (typeof args?.project === 'string' && args.project.trim()) {
-            const resolved = resolveProjectArg(args, exec);
-            if (!resolved.ok) return resolved;
-            found = findTask(base, taskId, resolved.project.key);
-          } else {
-            found = findTask(base, taskId, null);
-          }
+          const resolved = resolveProjectArg(args ?? {}, exec);
+          if (!resolved.ok) return resolved;
+          const found = findTask(base, taskId, resolved.project.key);
           if (!found) return { ok: false, status: 'not-found', error: '找不到任务：' + taskId };
           const turn = activeTurns.get(sid)?.turn ?? null;
           const binding = recordBinding(base, {
@@ -944,7 +1597,7 @@ export function apply(ctx, rawConfig = {}) {
     },
     {
       name: 'workspace_task_create',
-      description: '在当前项目新建一个跨会话任务文件并把当前会话绑定到它（用户说“新任务：…”或开始值得续做的事时用）。只允许顶层会话调用；默认 status=active。',
+      description: '在当前会话归属项目中新建一个跨会话任务文件并把当前会话绑定到它（用户说“新任务：…”或开始值得续做的事时用）。未归属必须先 workspace_session_route；不能建到别的项目。只允许顶层会话调用；默认 status=active。',
       parameters: {
         type: 'object',
         properties: {
@@ -952,7 +1605,7 @@ export function apply(ctx, rawConfig = {}) {
           goal: { type: 'string', description: '可选：任务目标。' },
           next: { type: 'string', description: '可选：下一步。' },
           status: { type: 'string', enum: ['active', 'waiting', 'blocked', 'paused', 'done', 'abandoned'], description: '默认 active。' },
-          project: { type: 'string', description: '可选：项目 key/路径/标题；省略时用当前会话项目。' },
+          project: { type: 'string', description: '可选：项目 key/路径/标题；必须等于当前会话归属项目。' },
         },
         required: ['title'],
         additionalProperties: false,
@@ -961,6 +1614,8 @@ export function apply(ctx, rawConfig = {}) {
       async execute(args, exec) {
         try {
           if (!base) return notConfigured();
+          const blocked = ensureReady();
+          if (blocked) return blocked;
           if (isSubagentCaller(exec)) return { ok: false, status: 'forbidden', error: 'curator/子代理不得调用 workspace_task_create。' };
           const session = sessionOfExec(exec);
           const sid = sessionIdOf(session);
@@ -970,17 +1625,9 @@ export function apply(ctx, rawConfig = {}) {
           const status = typeof args?.status === 'string' ? args.status.trim().toLowerCase() : 'active';
           if (!TASK_STATUSES.includes(status)) return { ok: false, status: 'invalid-status', error: '无效 status：' + status + '；可用：' + TASK_STATUSES.join(', ') };
           const now = new Date();
-          const sessionProject = session?.header?.cwd ? resolveSessionProject(session, now) : null;
-          let project = sessionProject;
-          if (typeof args?.project === 'string' && args.project.trim()) {
-            const resolved = resolveProjectArg(args, exec);
-            if (!resolved.ok) return resolved;
-            if (sessionProject && resolved.project.key !== sessionProject.key) {
-              return { ok: false, status: 'project-mismatch', error: '当前会话属于 ' + sessionProject.key + '，不能把它的任务建到 ' + resolved.project.key + '；请到对应项目的会话里创建。' };
-            }
-            project = resolved.project;
-          }
-          if (!project) return { ok: false, status: 'no-project', error: '当前会话 cwd 不属于任何已跟踪工作区；请在 DSH 工作区的会话中创建任务，或切到对应工作区。' };
+          const resolved = resolveProjectArg(args ?? {}, exec);
+          if (!resolved.ok) return resolved;
+          const project = resolved.project;
           ensureProjectScaffold(base, project, now);
           const created = createTask(base, project, {
             title, goal: typeof args?.goal === 'string' ? args.goal : '', next: typeof args?.next === 'string' ? args.next : '',
@@ -998,6 +1645,126 @@ export function apply(ctx, rawConfig = {}) {
         } catch (error) { return { ok: false, status: 'error', error: textError(error) }; }
       },
     },
+    {
+      name: 'workspace_session_close',
+      description: '结束当前会话的阶段归档（仅顶层、已归属会话）：由独立归档作者撰写阶段归档候选、独立只读 verifier 一次性核查，通过后才写入 归档/<YYYY>/<projectKey>--session-<tag>/归档说明.md 并更新 归档/索引.md；不修改项目状态；核查/格式不通过则 fail closed、不落盘。reason 必填（用户明确说结束/归档/收尾本会话的原话）。默认 wait=true；已有整理/归档运行或 wait=false 时返回 queued。',
+      parameters: {
+        type: 'object',
+        properties: {
+          reason: { type: 'string', description: '必填：用户明确表示结束本会话 / 阶段归档的原话或理由。' },
+          wait: { type: 'boolean', description: '可选，默认 true；false 时排队并立即返回 queued。' },
+        },
+        required: ['reason'],
+        additionalProperties: false,
+      },
+      output,
+      async execute(args, exec) {
+        try {
+          if (!base) return notConfigured();
+          const blocked = ensureReady();
+          if (blocked) return blocked;
+          if (isSubagentCaller(exec)) return { ok: false, status: 'forbidden', error: 'curator/子代理不得调用 workspace_session_close。' };
+          const session = sessionOfExec(exec);
+          const sid = sessionIdOf(session);
+          if (!sid) return { ok: false, status: 'error', error: '当前工具调用缺少会话 id。' };
+          const bound = boundContextForExec(exec);
+          if (!bound.ok) return bound;
+          const { config } = loadConfig(base);
+          if (config.enabled === false) return { ok: false, status: 'disabled', error: 'vault 已停用。' };
+          const now = new Date();
+          const reason = oneLineText(redactSecrets(args?.reason ?? args?.userQuote ?? ''), 500);
+          if (!reason) return { ok: false, status: 'invalid-reason', error: 'reason 必填：请提供用户明确表示结束本会话 / 阶段归档的原话。' };
+          if (isSessionArchived(bound.session)) {
+            return { ok: true, status: 'already-archived', requestId: bound.session.archive?.requestId ?? null, archivePath: bound.session.archive?.archivePath ?? null, message: '本会话已归档。' };
+          }
+          const created = createArchiveRequest({
+            paths: base, config, scope: 'session', projectKey: bound.project.key, sessionId: sid,
+            reason, trigger: 'conversation', actor: 'conversation', now,
+          });
+          if (!created.ok) return created;
+          if (created.duplicate) {
+            return {
+              ok: true, status: created.request.status, duplicate: true, requestId: created.request.requestId,
+              runId: created.request.runId ?? null, archivePath: created.request.archivePath ?? null,
+              message: '已有进行中的归档请求，不会重复启动。',
+            };
+          }
+          const wait = args?.wait !== false;
+          if (!wait || runningProjectKey || archiveRunning) {
+            return {
+              ok: true, status: 'queued', requestId: created.request.requestId, runId: null,
+              message: wait ? '已有整理/归档在运行；请求已排队，稍后会自动开始。' : '请求已排队。',
+            };
+          }
+          const parent = exec?.agent ?? null;
+          if (!parent) return { ok: true, status: 'queued', requestId: created.request.requestId, message: '没有可用的主会话 agent；请求已排队。' };
+          const task = startArchiveRun(created.request, parent, config, now);
+          if (!task) return { ok: true, status: 'queued', requestId: created.request.requestId, message: '归档暂不可用；请求已排队。' };
+          return await task;
+        } catch (error) { return { ok: false, status: 'error', error: textError(error) }; }
+      },
+    },
+    {
+      name: 'workspace_project_close',
+      description: '项目收尾归档（仅顶层、仅当前会话归属项目）：对当前项目做完整阶段归档（scope=project），由独立归档作者 + 独立只读 verifier 流水线核查通过后才落盘：写入 归档/<YYYY>/<projectKey>/归档说明.md、更新 归档/索引.md、项目 status=done 与 README frontmatter 归档链接（不覆盖人工正文）。outcome 默认 completed（completed|abandoned|superseded）；核查/格式失败不改项目状态。reason 必填（用户明确说项目收尾/结束/归档的原话）。默认 wait=true；已有整理/归档运行或 wait=false 时返回 queued。',
+      parameters: {
+        type: 'object',
+        properties: {
+          outcome: { type: 'string', enum: ['completed', 'abandoned', 'superseded'], description: '可选，默认 completed。' },
+          reason: { type: 'string', description: '必填：用户明确表示项目收尾/归档的原话或理由。' },
+          project: { type: 'string', description: '可选：项目 key/路径/标题；必须等于当前会话归属项目。' },
+          wait: { type: 'boolean', description: '可选，默认 true；false 时排队并立即返回 queued。' },
+        },
+        required: ['reason'],
+        additionalProperties: false,
+      },
+      output,
+      async execute(args, exec) {
+        try {
+          if (!base) return notConfigured();
+          const blocked = ensureReady();
+          if (blocked) return blocked;
+          if (isSubagentCaller(exec)) return { ok: false, status: 'forbidden', error: 'curator/子代理不得调用 workspace_project_close。' };
+          const resolved = resolveProjectArg(args ?? {}, exec);
+          if (!resolved.ok) return resolved;
+          const project = resolved.project;
+          const { config } = loadConfig(base);
+          if (config.enabled === false) return { ok: false, status: 'disabled', error: 'vault 已停用。' };
+          const now = new Date();
+          const outcome = args?.outcome == null || args.outcome === '' ? 'completed' : String(args.outcome);
+          if (!OUTCOMES.includes(outcome)) return { ok: false, status: 'invalid-outcome', error: 'outcome 必须是 completed|abandoned|superseded。' };
+          const reason = oneLineText(redactSecrets(args?.reason ?? args?.userQuote ?? ''), 500);
+          if (!reason) return { ok: false, status: 'invalid-reason', error: 'reason 必填：请提供用户明确表示项目收尾/归档的原话。' };
+          if (isProjectArchived(project)) {
+            return { ok: true, status: 'already-archived', archivePath: project.archivePath ?? null, message: '项目已归档。' };
+          }
+          const created = createArchiveRequest({
+            paths: base, config, scope: 'project', projectKey: project.key, reason,
+            trigger: 'conversation', actor: 'conversation', outcome, now,
+          });
+          if (!created.ok) return created;
+          if (created.duplicate) {
+            return {
+              ok: true, status: created.request.status, duplicate: true, requestId: created.request.requestId,
+              runId: created.request.runId ?? null, archivePath: created.request.archivePath ?? null,
+              message: '已有进行中的归档请求，不会重复启动。',
+            };
+          }
+          const wait = args?.wait !== false;
+          if (!wait || runningProjectKey || archiveRunning) {
+            return {
+              ok: true, status: 'queued', requestId: created.request.requestId, runId: null,
+              message: wait ? '已有整理/归档在运行；请求已排队，稍后会自动开始。' : '请求已排队。',
+            };
+          }
+          const parent = exec?.agent ?? null;
+          if (!parent) return { ok: true, status: 'queued', requestId: created.request.requestId, message: '没有可用的主会话 agent；请求已排队。' };
+          const task = startArchiveRun(created.request, parent, config, now);
+          if (!task) return { ok: true, status: 'queued', requestId: created.request.requestId, message: '归档暂不可用；请求已排队。' };
+          return await task;
+        } catch (error) { return { ok: false, status: 'error', error: textError(error) }; }
+      },
+    },
   ];
 
   for (const definition of toolDefs) ctx.tools.register(definition);
@@ -1005,10 +1772,20 @@ export function apply(ctx, rawConfig = {}) {
   ctx.effect(() => {
     const offEvent = ctx.on('session/event', handleSessionEvent);
     let offDigestContext = null;
+    let offRouterContext = null;
+    try {
+      // Order 290: route/current-project hint before the task digest (300).
+      // Runtime context is not user speech; capture ignores it and nothing here writes files.
+      offRouterContext = ctx.systemPrompt.context({
+        name: 'workspace-keeper:project-router',
+        order: 290,
+        interpolate: false,
+        text: routerContextForAssembly,
+      });
+    } catch (error) { reportError('register-router-context', error); }
     try {
       // Order 300: after the core runtime contexts (WORKING_DIRECTORY=100 … PLUGIN_CLIS=220).
-      // The callback runs for every assembly; it is pure except for syncing diagnostics and
-      // lazily scaffolding the project README on first touch.
+      // The callback runs for every assembly; it is read-only except for diagnostics.
       offDigestContext = ctx.systemPrompt.context({
         name: 'workspace-keeper:task-digest',
         order: 300,
@@ -1016,6 +1793,7 @@ export function apply(ctx, rawConfig = {}) {
         text: digestContextForAssembly,
       });
     } catch (error) { reportError('register-digest-context', error); }
+    try { setupHttp(); } catch (error) { reportError('http-setup', error); }
     const tick = setInterval(() => {
       if (disposed) return;
       try { sweepLive('timer'); } catch (error) { reportError('sweep-tick', error); }
@@ -1023,6 +1801,7 @@ export function apply(ctx, rawConfig = {}) {
     addTimer(tick);
     return () => {
       disposed = true;
+      try { if (typeof offRouterContext === 'function') offRouterContext(); } catch { /* ignore */ }
       try { if (typeof offDigestContext === 'function') offDigestContext(); } catch { /* ignore */ }
       try { if (typeof offEvent === 'function') offEvent(); } catch { /* ignore */ }
       try { clearInterval(tick); } catch { /* ignore */ }
@@ -1030,6 +1809,8 @@ export function apply(ctx, rawConfig = {}) {
       timers.clear();
       postTurnTimers.clear();
       activeTurns.clear();
+      for (const off of httpDisposers) { try { off(); } catch { /* ignore */ } }
+      httpDisposers.length = 0;
     };
   }, 'dsh-workspace-keeper');
 
@@ -1039,8 +1820,12 @@ export function apply(ctx, rawConfig = {}) {
     evaluateProject,
     evaluateRoot: evaluateProject, // v0.1 alias for callers that still use the old name
     handleSessionEvent,
+    processArchiveQueue,
+    buildBoard,
+    handleApiHttp,
     diagnostics,
     get runningProjectKey() { return runningProjectKey; },
     get runningRoots() { return new Set(runningProjectKey ? [runningProjectKey] : []); },
+    get archiveRunning() { return archiveRunning ? { ...archiveRunning } : null; },
   };
 }

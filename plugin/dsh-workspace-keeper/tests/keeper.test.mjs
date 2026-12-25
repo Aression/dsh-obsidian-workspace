@@ -24,6 +24,18 @@ function qa(...parts) { return path.join(...parts); }
 function toAbs(root, rel) { return path.join(root, ...String(rel).split('/')); }
 function topicFile(root, name = '测试主题.md') { return qa(root, '记录', '主题', name); }
 
+async function routeCreate(h, agent, title, extra = {}) {
+  return h.toolMap.get('workspace_session_route').execute({
+    action: 'create', title, reason: '测试路由：' + title, evidence: '用户明确开始 ' + title, ...extra,
+  }, { agent });
+}
+
+async function routeAttach(h, agent, projectKey, extra = {}) {
+  return h.toolMap.get('workspace_session_route').execute({
+    action: 'attach', projectKey, reason: '测试路由：延续已有项目', evidence: '用户明确延续', ...extra,
+  }, { agent });
+}
+
 test('v0.2 tracks multiple DSH workspaces as separate projects; ignores vault and internal sessions', async () => {
   const vault = makeVault();
   const alpha = makeWorkspace();
@@ -37,6 +49,10 @@ test('v0.2 tracks multiple DSH workspaces as separate projects; ignores vault an
   const h = makeContext({ agents: [a, b], workspaces });
   const api = apply(h.ctx, { vaultRoot: vault.root });
   try {
+    const routedA = await routeCreate(h, a, 'Alpha 项目', { goal: '验证 Alpha 归属' });
+    assert.equal(routedA.ok, true, JSON.stringify(routedA));
+    const routedB = await routeCreate(h, b, 'Beta 项目', { goal: '验证 Beta 归属' });
+    assert.equal(routedB.ok, true, JSON.stringify(routedB));
     sendTurn(h, alpha.root, 1, {
       sessionId: SA,
       user: '我们决定采用方案 A；下一步是补测试。token sk-abcdefghijklmnopqrstuvwxyz123456',
@@ -133,6 +149,11 @@ test('workspace_task_* tools, task binding, and per-assembly cross-session diges
   apply(h.ctx, { vaultRoot: vault.root });
   const tool = (name, args, who) => h.toolMap.get(name).execute(args ?? {}, { agent: who });
   try {
+    const routed = await routeCreate(h, a, '任务项目', { goal: '验证跨会话任务' });
+    assert.equal(routed.ok, true, JSON.stringify(routed));
+    const routedKey = routed.project.key;
+    assert.equal((await routeAttach(h, b, routedKey)).ok, true);
+    assert.equal((await routeAttach(h, c, routedKey)).ok, true);
     const created = await tool('workspace_task_create', { title: '实现登录', goal: '让登录可恢复', next: '补跨会话测试' }, a);
     assert.equal(created.ok, true, JSON.stringify(created));
     assert.match(created.taskId, /^T-\d{8}-[0-9a-f]{4}$/);
@@ -186,7 +207,9 @@ test('workspace_task_* tools, task binding, and per-assembly cross-session diges
     assert.ok(digest.includes('补跨会话测试'));
     // Internal subagent sessions and untracked cwd get no digest context.
     assert.equal(h.contextText({ header: { id: 'session-sub', cwd: ws.root, origin: 'subagent' } }), '');
-    assert.equal(h.contextText({ header: { id: 'session-outside', cwd: path.dirname(ws.root) } }), '');
+    const outside = h.contextText({ header: { id: 'session-outside', cwd: path.dirname(ws.root) } });
+    assert.ok(outside.includes('workspace-keeper:project-router') || outside.includes('[workspace-keeper · 项目路由'));
+    assert.ok(!outside.includes('跨会话任务摘要'));
 
     sendTurn(h, ws.root, 1, { sessionId: SB, user: '继续实现登录，补测试。', assistant: '好的。' });
     assert.equal(b.injected.length, 0);
@@ -263,6 +286,9 @@ test('manual run: a curator taskAssignment creates a cross-session binding and c
   });
   const api = apply(h.ctx, { vaultRoot: vault.root });
   try {
+    const routed = await routeCreate(h, a, '手工项目', { goal: '验证手动整理' });
+    assert.equal(routed.ok, true, JSON.stringify(routed));
+    assert.equal((await routeAttach(h, b, routed.project.key)).ok, true);
     const created = await h.toolMap.get('workspace_task_create').execute(
       { title: '实现登录', next: '补跨会话测试' }, { agent: a });
     assert.equal(created.ok, true, JSON.stringify(created));
@@ -346,6 +372,8 @@ test('invalid taskAssignments roll back written files and keep pending + binding
   });
   apply(h.ctx, { vaultRoot: vault.root });
   try {
+    const routed = await routeCreate(h, a, '回滚项目');
+    assert.equal(routed.ok, true, JSON.stringify(routed));
     sendTurn(h, ws.root, 1, { sessionId: SA, user: '这条 pending 将被试图错误绑定。', assistant: '好。' });
     const base = workspacePaths(vault.root);
     const project = listProjects(loadRegistry(base))[0];
@@ -399,6 +427,8 @@ test('policy violations are rolled back, quarantined, and never consume pending'
   });
   apply(h.ctx, { vaultRoot: vault.root });
   try {
+    const routed = await routeCreate(h, a, '规则项目');
+    assert.equal(routed.ok, true, JSON.stringify(routed));
     sendTurn(h, ws.root, 1, { sessionId: SA, user: '试图触发越权写入。', assistant: '好。' });
     const base = workspacePaths(vault.root);
     const project = listProjects(loadRegistry(base))[0];
@@ -448,6 +478,8 @@ test('auto trigger fires after turn/end, runs a silent curator and updates the g
   });
   const api = apply(h.ctx, { vaultRoot: vault.root });
   try {
+    const routed = await routeCreate(h, a, '自动项目', { goal: '验证自动整理触发' });
+    assert.equal(routed.ok, true, JSON.stringify(routed));
     sendTurn(h, ws.root, 1, { sessionId: SA, user: '自动触发测试。', assistant: '收到。' });
     await waitFor(() => readJournal(vault.root).some((e) => e.event === 'completed') && api.runningProjectKey === null, 9000);
     assert.equal(subagents.starts, 1);
@@ -534,6 +566,8 @@ test('missing vault configuration is reported without throwing; auto trigger nee
   });
   const api = apply(h.ctx, { vaultRoot: vault.root });
   try {
+    const routed = await routeCreate(h, makeAgent(ws.root, SA), '无活会话项目');
+    assert.equal(routed.ok, true, JSON.stringify(routed));
     sendTurn(h, ws.root, 1, { sessionId: SA, user: '没有 live agent，不应启动 curator。', assistant: '好。' });
     const base = workspacePaths(vault.root);
     const project = listProjects(loadRegistry(base))[0];

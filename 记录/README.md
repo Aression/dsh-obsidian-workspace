@@ -15,7 +15,7 @@
 
 ## 自动日志
 
-`记录/日志/<projectKey>/YYYY-MM-DD.md` 由 `dsh-workspace-keeper` 在每个顶层 DSH 回合结束时追加（按项目分目录，按本机本地日期分文件）。`<projectKey>` 是当前 DSH Workspace 对应的项目 key（如 `myapp-3f2a`，见 [项目/README.md](../项目/README.md)）。v0.2 起每个项目有自己的日志目录。
+`记录/日志/<projectKey>/YYYY-MM-DD.md` 由 `dsh-workspace-keeper` 在每个顶层 DSH 回合结束时追加（按**逻辑项目**分目录，按本机本地日期分文件）。`<projectKey>` 是当前 session 通过 `workspace_session_route` 归属的项目 key（如 `myapp-3f2a`，见 [项目/README.md](../项目/README.md)），不是由 cwd/workspace 直接决定。未归属回合先写入 `.dsh-workspace/staging/`，路由成功后按原始日期/时间补写到这里；不会丢，也不会被硬塞进某个项目。
 
 ```markdown
 ### 21:30 · turn 3 · sess-a1b2c3d4
@@ -24,7 +24,7 @@
 **工具** Read, Grep
 ```
 
-- 标题里的 `sess-xxxxxxxx` 是 sessionId 的前 8 位；引用日志小节时以 `.dsh-workspace/projects/<projectKey>/pending.jsonl` 的 `link` / `anchor` 为准（pending 由插件每回合写入）。
+- 标题里的 `sess-xxxxxxxx` 是 sessionId 的前 8 位；引用日志小节时以 `.dsh-workspace/projects/<projectKey>/pending.jsonl` 的 `link` / `anchor` 为准（pending 由插件每回合写入）。未归属 session 的 staging 条目在回放后同样保持原始 anchor，因此「今天才路由」不会把旧回合改写成今天的日志。
 - 文本每条默认最多 1200 字（`capture.maxMessageChars`），超出会截断并带 `…[截断]`；工具有名称列表开关（`capture.includeToolNames`），**不记录工具参数、输出或推理**。
 - 写盘前做保守的密钥掩码（如 `sk-…`、`Authorization:`、`Bearer …` → `[REDACTED]`）；掩码不是万能的，仍不要主动贴密钥。
 - 日志是原始证据：**keeper 不改写、不删除、不“纠错”**。要总结，就写新的记录，并在 `source` 里指向日志的小节。
@@ -89,6 +89,6 @@ source:
 - 新事实 / 对话摘录 / 待核实 → `收件箱/`
 - 可复用结论、方法、偏好（带来源） → `主题/`
 - 当前项目状态 → `项目/<projectKey>/README.md`
-- 跨会话任务 → `项目/<projectKey>/任务/T-YYYYMMDD-<4hex>.md`；用 `workspace_task_list` / `workspace_task_get` / `workspace_task_bind` / `workspace_task_create` 操作
+- 跨会话任务 → 当前会话归属项目的 `任务/T-YYYYMMDD-<4hex>.md`；用 `workspace_task_list` / `workspace_task_get` / `workspace_task_bind` / `workspace_task_create` 操作（未归属先用 `workspace_session_route`；不能跨项目操作）
 - 需别人回复 / 接力的承诺 → `协作/`
 - 已完成、过期、冷存 → 走 keeper 归档流程（见 [归档/README.md](../归档/README.md)）

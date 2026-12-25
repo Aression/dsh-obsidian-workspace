@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { EventEmitter } from 'node:events';
 
 export const PLUGIN_ROOT = path.resolve(import.meta.dirname, '..');
 
@@ -11,7 +12,7 @@ function write(root, rel, text) {
 }
 
 /** Create a small, deterministic four-zone workspace in the OS temp directory. */
-export function makeVault({ triggers = {}, capture = {}, health = {}, tracking = {}, title = 'Keeper 测试工作区' } = {}) {
+export function makeVault({ triggers = {}, capture = {}, health = {}, tracking = {}, archive = {}, title = 'Keeper 测试工作区' } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-workspace-keeper-test-'));
   for (const rel of ['记录/收件箱', '记录/日志', '记录/主题', '记录/附件', '项目', '协作/待回应', '协作/交接', '协作/约定', '归档', '.dsh/skills/workspace-keeper', '.dsh-workspace/templates']) {
     fs.mkdirSync(path.join(root, ...rel.split('/')), { recursive: true });
@@ -24,6 +25,7 @@ export function makeVault({ triggers = {}, capture = {}, health = {}, tracking =
     capture,
     health,
     tracking,
+    archive,
     mnemon: { enabled: true, mode: 'optional', packageName: 'dsh-mnemon' },
   }, null, 2));
   write(root, 'AGENTS.md', '# 测试工作区宪法\n\n这是一份只用于自动测试的规则文本。不得读取真实密钥。\n');
@@ -38,7 +40,7 @@ export function makeVault({ triggers = {}, capture = {}, health = {}, tracking =
   write(root, '项目/README.md', '# 项目\n');
   write(root, '协作/README.md', '# 协作\n');
   write(root, '归档/README.md', '# 归档\n');
-  write(root, '归档/索引.md', '# 归档索引\n\n| 归档包 | 状态 |\n| --- | --- |\n');
+  write(root, '归档/索引.md', '# 归档索引\n\n| 归档日期 | 归档包 | 类型 | 原位置 | 原位置状态 | 说明 |\n| --- | --- | --- | --- | --- | --- |\n');
   write(root, '记录/收件箱/2026-12-20-welcome.md', [
     '---',
     'type: record',
@@ -64,11 +66,25 @@ export function makeWorkspace() {
 }
 
 /** A fake DSH plugin context: just enough of tools/agents/subagents/events to exercise index.js. */
-export function makeContext({ agents = [], subagents = null, workspaces = [] } = {}) {
+export function makeContext({ agents = [], subagents = null, workspaces = [], webServer = null } = {}) {
   const toolMap = new Map();
   const eventHandlers = new Map();
   const promptContexts = new Map();
+  const routes = [];
   let effectDisposer = null;
+  const server = webServer ?? {
+    register(route) {
+      routes.push(route);
+      return () => {
+        const i = routes.indexOf(route);
+        if (i >= 0) routes.splice(i, 1);
+      };
+    },
+  };
+  const scopedGet = (name) => {
+    if (name === 'webServer') return server;
+    return undefined;
+  };
   const ctx = {
     logger: { warn: () => {}, info: () => {} },
     tools: {
@@ -105,11 +121,16 @@ export function makeContext({ agents = [], subagents = null, workspaces = [] } =
       };
       if (name === 'subagents') return subagents;
       if (name === 'workspaceRegistry') return ctx.workspaceRegistry;
+      if (name === 'webServer') return server;
       return undefined;
+    },
+    inject(names, callback) {
+      if (!Array.isArray(names) || !names.includes('webServer')) return undefined;
+      return callback({ get: scopedGet, webServer: server });
     },
   };
   return {
-    ctx, toolMap, agentList: agents, promptContexts,
+    ctx, toolMap, agentList: agents, promptContexts, routes, webServer: server,
     /** Evaluate registered runtime-context providers as a pre-request assembly would. */
     contextText(session) {
       return [...promptContexts.values()].map((definition) => {
@@ -242,4 +263,122 @@ export function snapshotFilesOnDisk(root) {
   };
   walk(root);
   return out;
+}
+
+/** Dispatch a fake HTTP request to the plugin's registered webServer prefix route. */
+export async function httpRequest(h, { method = 'GET', url = '/', headers = {}, body = null } = {}) {
+  const route = h.routes.find((r) => url === r.path || url.startsWith(r.path + '/') || url.startsWith(r.path + '?'));
+  if (!route) throw new Error('no webServer route registered for ' + url);
+  const req = new EventEmitter();
+  req.method = method;
+  req.url = url;
+  req.headers = { host: '127.0.0.1:3080', ...headers };
+  req.destroy = () => {};
+  const res = new EventEmitter();
+  res.statusCode = 200;
+  res.headers = {};
+  res.setHeader = (key, value) => { res.headers[String(key).toLowerCase()] = String(value); };
+  let payload = '';
+  res.end = (chunk) => {
+    if (chunk !== undefined && chunk !== null) payload += String(chunk);
+    res.emit('end');
+  };
+  const done = new Promise((resolve) => res.once('end', () => resolve({
+    status: res.statusCode,
+    headers: res.headers,
+    text: payload,
+    json() { try { return JSON.parse(payload); } catch { return null; } },
+  })));
+  const pending = Promise.resolve(route.handler(req, res));
+  setImmediate(() => {
+    if (body !== null && body !== undefined) {
+      req.emit('data', Buffer.from(typeof body === 'string' ? body : JSON.stringify(body)));
+    }
+    req.emit('end');
+  });
+  await pending;
+  return done;
+}
+
+export function readRunFile(spec, name) {
+  const runId = parseRunIdFromPrompt(spec);
+  return fs.readFileSync(path.join(spec.cwd, '.dsh-workspace', 'runs', runId, name), 'utf8');
+}
+
+const DEFAULT_ARCHIVE_BODY = [
+  '## 阶段与目标',
+  '',
+  '完成本阶段测试目标。',
+  '',
+  '## 结果',
+  '',
+  '已按冻结证据完成阶段成果。',
+  '',
+  '## 关键决定',
+  '',
+  '沿用现有约定。',
+  '',
+  '## 交付物与入口',
+  '',
+  '项目 README 与日志。',
+  '',
+  '## 未闭环与下一步',
+  '',
+  '待确认。',
+  '',
+  '## 依据',
+  '',
+  '见冻结 evidence 来源。',
+].join('\n');
+
+export function authorReply(spec, { body, summary = '阶段归档测试摘要', claims = null, outcome = null, skipped = false, reason = null } = {}) {
+  const runId = parseRunIdFromPrompt(spec);
+  const evidence = JSON.parse(readRunFile(spec, 'archive-evidence.json'));
+  if (skipped) {
+    return '```archive-candidate\n' + JSON.stringify({
+      schema: 'dsh-workspace/archive-candidate/v1', runId, scope: evidence.scope, skipped: true, reason: reason ?? '证据不足',
+    }) + '\n```';
+  }
+  const src = evidence.sources[0]?.id ?? 'S1';
+  const payload = {
+    schema: 'dsh-workspace/archive-candidate/v1',
+    runId,
+    scope: evidence.scope,
+    summary,
+    ...(evidence.scope === 'project' ? { outcome: outcome ?? 'completed' } : {}),
+    body: body ?? DEFAULT_ARCHIVE_BODY,
+    claims: claims ?? [{ id: 'C1', text: '本阶段已形成阶段成果。', sources: [src] }],
+  };
+  return '```archive-candidate\n' + JSON.stringify(payload, null, 2) + '\n```';
+}
+
+export function verifierReply(spec, overrides = {}) {
+  const runId = parseRunIdFromPrompt(spec);
+  const candidate = JSON.parse(readRunFile(spec, 'archive-candidate.json'));
+  const evidence = JSON.parse(readRunFile(spec, 'archive-evidence.json'));
+  const ids = new Set(evidence.sources.map((s) => s.id));
+  const claims = candidate.claims.map((c) => {
+    const valid = c.sources.filter((s) => ids.has(s));
+    return { id: c.id, support: 'supported', sources: valid.length ? valid : ['S1'], note: '' };
+  });
+  const payload = {
+    schema: 'dsh-workspace/archive-verdict/v1',
+    runId,
+    verdict: 'pass',
+    summary: '核查通过：来源吻合。',
+    claims,
+    blocking: [],
+    nonBlocking: [],
+    ...overrides,
+  };
+  return '```archive-verdict\n' + JSON.stringify(payload, null, 2) + '\n```';
+}
+
+/** Fake subagents service dispatching archive author / verifier by spec.label. */
+export function archiveSubagents({ author, verifier } = {}) {
+  return makeSubagents(async (spec) => {
+    if (spec.label === 'workspace-keeper-archive-author') return author ? author(spec) : authorReply(spec);
+    if (spec.label === 'workspace-keeper-archive-verifier') return verifier ? verifier(spec) : verifierReply(spec);
+    return 'unexpected label ' + spec.label;
+  });
 }
