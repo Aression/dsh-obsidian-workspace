@@ -489,16 +489,46 @@ export function resolveTaskAssignments({ assignments = [], packetIds = [], proce
 export function loadRuntime(paths, now = new Date()) {
   const raw = readJson(paths.runtimeFile, null) || {};
   const day = localDay(now);
+  const sameDay = raw.day === day;
+  const legacyRuns = sameDay ? Math.max(0, Number(raw.autoRunsToday) || 0) : 0;
+  // Curator and stale-auto archive budgets are independent. Older
+  // ledgers only have autoRunsToday, which belonged to the curator.
+  const curatorRunsToday = sameDay
+    ? (raw.curatorRunsToday != null ? Math.max(0, Number(raw.curatorRunsToday) || 0) : (raw.archiveRunsToday == null ? legacyRuns : 0))
+    : 0;
+  const archiveRunsToday = sameDay && raw.archiveRunsToday != null
+    ? Math.max(0, Number(raw.archiveRunsToday) || 0)
+    : 0;
+  const legacyLastAttempt = typeof raw.lastAutoAttemptAt === 'string' ? raw.lastAutoAttemptAt : null;
+  const legacyLastRun = typeof raw.lastAutoRunAt === 'string' ? raw.lastAutoRunAt : null;
   return {
     schema: RUNTIME_SCHEMA,
     day,
-    autoRunsToday: raw.day === day ? Number(raw.autoRunsToday) || 0 : 0,
-    lastAutoAttemptAt: typeof raw.lastAutoAttemptAt === 'string' ? raw.lastAutoAttemptAt : null,
-    lastAutoRunAt: typeof raw.lastAutoRunAt === 'string' ? raw.lastAutoRunAt : null,
+    autoRunsToday: curatorRunsToday + archiveRunsToday,
+    curatorRunsToday,
+    archiveRunsToday,
+    lastAutoAttemptAt: legacyLastAttempt,
+    lastAutoRunAt: legacyLastRun,
+    lastCuratorAutoAt: typeof raw.lastCuratorAutoAt === 'string' ? raw.lastCuratorAutoAt : (legacyLastAttempt ?? legacyLastRun),
+    lastArchiveAutoAt: typeof raw.lastArchiveAutoAt === 'string' ? raw.lastArchiveAutoAt : null,
     lastSweepAt: typeof raw.lastSweepAt === 'string' ? raw.lastSweepAt : null,
     lastAutoProject: typeof raw.lastAutoProject === 'string' ? raw.lastAutoProject : null,
+    lastCuratorProject: typeof raw.lastCuratorProject === 'string' ? raw.lastCuratorProject : (typeof raw.lastAutoProject === 'string' ? raw.lastAutoProject : null),
+    lastArchiveProject: typeof raw.lastArchiveProject === 'string' ? raw.lastArchiveProject : null,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
   };
+}
+
+export function curatorAutoBudget(config, runtime = {}) {
+  const max = Math.max(0, Math.round(Number(config?.triggers?.maxAutoRunsPerDay ?? 6)));
+  const used = Math.max(0, Number(runtime.curatorRunsToday ?? 0) || 0);
+  return { used, max, remaining: Math.max(0, max - used), exhausted: used >= max };
+}
+
+export function archiveAutoBudget(config, runtime = {}) {
+  const max = Math.max(0, Math.round(Number(config?.archive?.maxAutoRunsPerDay ?? 6)));
+  const used = Math.max(0, Number(runtime.archiveRunsToday ?? 0) || 0);
+  return { used, max, remaining: Math.max(0, max - used), exhausted: used >= max };
 }
 
 export function saveRuntime(paths, runtime, now = new Date()) {

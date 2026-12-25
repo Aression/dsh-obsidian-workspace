@@ -73,7 +73,7 @@ export function anchorsForSession(allAnchors, sessionId, sessionTag) {
 
 export function sessionTagFromSessionId(sessionId) {
   const stripped = String(sessionId ?? '').replace(/^session[-_]/i, '');
-  const head = stripped.slice(0, 8).replace(/[^A-Za-z0-9]/g, '');
+  const head = stripped.replace(/[^A-Za-z0-9]/g, '').slice(0, 8);
   return 'sess-' + (head || 'unknown');
 }
 

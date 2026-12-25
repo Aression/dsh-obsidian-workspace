@@ -67,12 +67,12 @@ verified_run: run-YYYYMMDDHHMMSS-<hex>
 - 同一目标已有 `queued | running | verifying` 请求时，重复提交是幂等的（返回已有请求，不重复启动）。
 - 请求、进度与诊断在侧边栏看板（DSH main 面板「工作区看板」）与 `GET /api/dsh-workspace-keeper/archive-status`、`GET /api/dsh-workspace-keeper/board` 可见。
 - 每次运行的冻结输入、作者/verifier prompt、候选、草稿、verdict、合同校验与 outcome 留在 `.dsh-workspace/runs/<runId>/`：`archive-evidence.json`、`archive-candidate.json`、`archive-verdict.json`、`archive-verdict-record`（同文件）、`archive-contract.json`、`archive-note-draft.md`、`outcome.json`。
-- 归档运行与 curator 共用全局单飞锁；`stale-auto` 还受 `triggers.maxAutoRunsPerDay` 全局每日预算约束。
+- 归档运行与 curator 共用全局单飞锁；`stale-auto` 使用独立的 `archive.maxAutoRunsPerDay` 每日预算（默认 6），在拿到全局锁后才扣费，排队重试不重复扣。诊断（`archive.budget` / `queue` / `skipReasons` / `lastScan` / `configWarnings`）在 `workspace_keeper_status`、`workspace_keeper_health` 与 `/archive-status` 可见。
 
 ## 过期自动归档（session）
 
 - **过期是派生状态**：未归档且 `now - lastActivityAt >= archive.sessionStaleDays`（默认 7 天）；逾期显示「已过期 N 天」，不等于判定完成。
-- 自动归档还需同时满足：`archive.autoSessionArchive: true`、未 `crossProject`、**同项目存在后续 session**（`laterSessionsFor`，最多取 `archive.laterSessionsMax` 个；`laterAnchorsPerSession` 个锚点作为 `L*` laterContext）、没有进行中的请求、`autoAttempts` 未达 `archive.autoAttemptsPerSession`（默认 1）。每个 session 的自动尝试次数独立记录。
+- 自动归档还需同时满足：`archive.autoSessionArchive: true`、未 `crossProject`、会话 `turnCount ≥ 1`、有日志锚点、所属项目未归档、**同项目存在后续 session**（`laterSessionsFor`，最多取 `archive.laterSessionsMax` 个；`laterAnchorsPerSession` 个锚点作为 `L*` laterContext）、没有进行中的请求、`autoAttempts` 未达 `archive.autoAttemptsPerSession`（默认 1）。每个 session 的自动尝试次数独立记录；不满足的会话跳过并计入 `skipReasons`。
 - 自动请求由活着的已归属顶层会话处理；没有可用会话时保持 `queued`（看板显示等待），不会假报 `archived`。
 - 自动归档触发理由由插件生成（`自动归档：会话已超过 N 天无活动，且同项目存在后续会话…`）。
 

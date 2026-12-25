@@ -17,7 +17,7 @@
     "minPendingForIdle": 1,
     "maxPending": 20,
     "cooldownMinutes": 20,
-    "maxAutoRunsPerDay": 6,
+    "maxAutoRunsPerDay": 8,
     "sweepIntervalSeconds": 60,
     "subagentTimeoutMinutes": 8
   },
@@ -36,6 +36,20 @@
   },
   "curator": {
     "maxPendingInPacket": 12
+  },
+  "archive": {
+    "autoSessionArchive": true,
+    "maxAutoRunsPerDay": 8,
+    "sessionStaleDays": 7,
+    "laterSessionsMax": 3,
+    "laterAnchorsPerSession": 2,
+    "autoAttemptsPerSession": 1,
+    "summarySoftLimit": 1800,
+    "summaryHardLimit": 3000,
+    "reasonMinChars": 4,
+    "reasonMaxChars": 500,
+    "authorTimeoutMinutes": 6,
+    "verifierTimeoutMinutes": 4
   },
   "mnemon": {
     "enabled": true,

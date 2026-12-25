@@ -552,18 +552,24 @@ export function laterSessionsFor(index, record, config = {}) {
 
 /**
  * Pure eligibility check for automatic stale-session archiving.
- * Requires: not archived, auto enabled, not cross-project, expired, a later
- * session in the same project, and remaining auto attempts.
+ * Requires: not archived, auto enabled, not cross-project, not in an archived
+ * project, at least one completed turn, expired, a later session in the same
+ * project, at least one captured log anchor, and remaining auto attempts.
+ * `hasLogEvidence` is supplied by the caller (which reads logs) and defaults
+ * to true so older pure callers keep working.
  */
-export function autoArchiveEligibility({ index, record, config, now = new Date() }) {
+export function autoArchiveEligibility({ index, record, config, now = new Date(), projectArchived = false, hasLogEvidence = true }) {
   if (!record) return { eligible: false, reason: 'missing', laterSessions: [] };
   if (isSessionArchived(record)) return { eligible: false, reason: 'archived', laterSessions: [] };
   if (config?.archive?.autoSessionArchive === false) return { eligible: false, reason: 'auto-disabled', laterSessions: [] };
   if (record.crossProject) return { eligible: false, reason: 'cross-project', laterSessions: [] };
+  if (projectArchived === true) return { eligible: false, reason: 'project-archived', laterSessions: [] };
+  if (!(Number(record.turnCount) >= 1)) return { eligible: false, reason: 'no-turns', laterSessions: [] };
   const life = sessionLifecycle(record, config, now);
   if (!life.expired) return { eligible: false, reason: 'not-expired', laterSessions: [] };
   const later = laterSessionsFor(index, record, config);
   if (!later.length) return { eligible: false, reason: 'no-later-session', laterSessions: [] };
+  if (hasLogEvidence === false) return { eligible: false, reason: 'no-log-anchors', laterSessions: later };
   const maxAttempts = Number(config?.archive?.autoAttemptsPerSession ?? 1);
   const attempts = Number(record.archive?.autoAttempts ?? 0);
   if (attempts >= maxAttempts) return { eligible: false, reason: 'auto-attempts-exhausted', laterSessions: later };

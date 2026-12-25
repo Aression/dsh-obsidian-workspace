@@ -29,6 +29,7 @@ import {
   projectPaths, ensureProjectScaffold, listTasks, findTask, createTask,
   currentBindingForSession, recordBinding, buildTaskDigest, loadRuntime, saveRuntime,
   TASK_CLOSED, TASK_STATUSES, projectView, listProjectViews, isProjectArchived,
+  archiveAutoBudget, curatorAutoBudget,
 } from './src/projects.js';
 import {
   loadSessionIndex, routeSession, resolveBoundProject, sessionsForProject, unroutedSessions,
@@ -39,6 +40,7 @@ import {
   createArchiveRequest, runArchive, loadArchiveRequests, recentArchiveRequests,
   activeRequestFor, autoArchiveReason, plannedArchiveDir, OUTCOMES,
 } from './src/archive.js';
+import { anchorsForSession, parseProjectLogAnchors, sessionTagFromSessionId } from './src/logs.js';
 import { ensureMigrated } from './src/migrate.js';
 import { newRunId, nowIso, readJson, listFiles, parseFrontmatter, toPosix, truncate, redactSecrets } from './src/util.js';
 
@@ -115,6 +117,7 @@ export function apply(ctx, rawConfig = {}) {
     lastArchiveStartAt: null,
     lastArchiveResult: null,
     lastArchiveSkip: null,
+    lastArchiveScan: null,
     lastError: null,
     lastSkip: null,
   };
@@ -563,9 +566,12 @@ export function apply(ctx, rawConfig = {}) {
     diagnostics.lastAutoStartAt = nowIso(now);
     try {
       const runtime = loadRuntime(base, now);
-      runtime.autoRunsToday = Number(runtime.autoRunsToday || 0) + 1;
+      runtime.curatorRunsToday = Number(runtime.curatorRunsToday || 0) + 1;
+      runtime.autoRunsToday = runtime.curatorRunsToday + Number(runtime.archiveRunsToday || 0);
+      runtime.lastCuratorAutoAt = nowIso(now);
       runtime.lastAutoAttemptAt = nowIso(now);
       runtime.lastAutoRunAt = nowIso(now);
+      runtime.lastCuratorProject = projectKey;
       runtime.lastAutoProject = projectKey;
       saveRuntime(base, runtime, now);
     } catch (error) {
@@ -604,18 +610,17 @@ export function apply(ctx, rawConfig = {}) {
   // ---------------------------------------------------------------------
   function startArchiveRun(request, parent, config, now = new Date()) {
     if (disposed || !base || archiveRunning) return null;
-    if (request.trigger === 'stale-auto') {
-      const runtime = loadRuntime(base, now);
-      const max = Math.max(0, Number(config?.triggers?.maxAutoRunsPerDay ?? 6));
-      if (Number(runtime.autoRunsToday || 0) >= max) {
-        diagnostics.lastArchiveSkip = { at: nowIso(now), requestId: request.requestId, reason: 'daily-limit' };
+    if (request.trigger === 'stale-auto' && !request.autoBudgetCounted) {
+      // Read-only pre-check. The real charge happens in runArchive after the
+      // global lock is held so a lock-busy retry never burns budget.
+      const budget = archiveAutoBudget(config, loadRuntime(base, now));
+      if (budget.exhausted) {
+        diagnostics.lastArchiveSkip = {
+          at: nowIso(now), requestId: request.requestId, reason: 'daily-limit',
+          used: budget.used, max: budget.max,
+        };
         return null;
       }
-      runtime.autoRunsToday = Number(runtime.autoRunsToday || 0) + 1;
-      runtime.lastAutoAttemptAt = nowIso(now);
-      runtime.lastAutoRunAt = nowIso(now);
-      runtime.lastAutoProject = request.projectKey;
-      try { saveRuntime(base, runtime, now); } catch (error) { reportError('save-runtime', error); }
     }
     archiveRunning = {
       requestId: request.requestId, scope: request.scope, projectKey: request.projectKey,
@@ -656,12 +661,20 @@ export function apply(ctx, rawConfig = {}) {
   /** Drain queued archive requests, then evaluate stale sessions (at most one auto start per tick). */
   function processArchiveQueue(source = 'timer') {
     if (disposed || !base || migration.ok === false) return null;
-    if (runningProjectKey || archiveRunning) return null;
     const now = new Date();
+    const scan = {
+      at: nowIso(now), source, stopReason: null, evaluated: 0, eligible: 0, started: 0, skipReasons: {},
+    };
+    diagnostics.lastArchiveScan = scan;
+    const noteSkip = (reason, extra = {}) => {
+      scan.skipReasons[reason] = (scan.skipReasons[reason] || 0) + 1;
+      diagnostics.lastArchiveSkip = { at: nowIso(now), ...extra, reason };
+    };
+    if (runningProjectKey || archiveRunning) { scan.stopReason = 'busy'; return null; }
     const { config } = loadConfig(base);
-    if (config.enabled === false) return null;
+    if (config.enabled === false) { scan.stopReason = 'disabled'; return null; }
     const agents = liveTopAgents();
-    if (!agents.length) return null;
+    if (!agents.length) { scan.stopReason = 'no-live-agent'; return null; }
     const defaultParent = agents[0];
     let ledger;
     try { ledger = loadArchiveRequests(base, now); } catch { ledger = { requests: [] }; }
@@ -669,37 +682,83 @@ export function apply(ctx, rawConfig = {}) {
       .filter((r) => r.status === 'queued')
       .sort((a, b) => (Date.parse(String(a.createdAt ?? '')) || 0) - (Date.parse(String(b.createdAt ?? '')) || 0));
     for (const request of queued) {
-      if (disposed || runningProjectKey || archiveRunning) return null;
+      if (disposed || runningProjectKey || archiveRunning) { scan.stopReason = 'busy'; return null; }
       const parent = liveParentForProject(request.projectKey, now) || defaultParent;
       const task = startArchiveRun(request, parent, config, now);
-      if (task) return null;
+      if (task) {
+        scan.started += 1;
+        scan.stopReason = 'started';
+        return null;
+      }
+      if (request.trigger === 'stale-auto' && !request.autoBudgetCounted) {
+        const budget = archiveAutoBudget(config, loadRuntime(base, now));
+        if (budget.exhausted) noteSkip('daily-limit', { requestId: request.requestId, projectKey: request.projectKey });
+      }
     }
-    if (runningProjectKey || archiveRunning) return null;
-    if (config.archive?.autoSessionArchive === false) return null;
+    if (runningProjectKey || archiveRunning) { scan.stopReason = 'busy'; return null; }
+    if (config.archive?.autoSessionArchive === false) { scan.stopReason = 'auto-disabled'; return null; }
     const runtime = loadRuntime(base, now);
-    const maxAuto = Math.max(0, Number(config?.triggers?.maxAutoRunsPerDay ?? 6));
-    if (Number(runtime.autoRunsToday || 0) >= maxAuto) return null;
+    const budget = archiveAutoBudget(config, runtime);
+    if (budget.exhausted) { scan.stopReason = 'daily-limit'; return null; }
+    const registry = loadRegistry(base);
     const index = loadSessionIndex(base, now);
+    const anchorsByProject = new Map();
+    const hasLogAnchors = (projectKey, sessionId) => {
+      if (!anchorsByProject.has(projectKey)) {
+        try { anchorsByProject.set(projectKey, parseProjectLogAnchors(base, projectKey)); }
+        catch { anchorsByProject.set(projectKey, []); }
+      }
+      return anchorsForSession(anchorsByProject.get(projectKey), sessionId, sessionTagFromSessionId(sessionId)).length > 0;
+    };
     const sessions = Object.values(index.sessions)
       .sort((a, b) => (Date.parse(String(a.lastActivityAt ?? '')) || 0) - (Date.parse(String(b.lastActivityAt ?? '')) || 0));
     for (const record of sessions) {
-      if (disposed || runningProjectKey || archiveRunning) break;
-      const eligibility = autoArchiveEligibility({ index, record, config, now });
-      if (!eligibility.eligible) continue;
-      if (activeTurns.has(record.sessionId)) continue;
-      if (activeRequestFor(base, { scope: 'session', projectKey: record.activeProjectKey, sessionId: record.sessionId }, now)) continue;
-      const parent = liveParentForProject(record.activeProjectKey, now) || defaultParent;
+      if (disposed || runningProjectKey || archiveRunning) { scan.stopReason = 'busy'; break; }
+      scan.evaluated += 1;
+      const projectKey = record.activeProjectKey;
+      const project = projectKey ? registry.projects?.[projectKey] : null;
+      if (!project) {
+        noteSkip('project-not-found', { sessionId: record.sessionId, projectKey });
+        continue;
+      }
+      const eligibility = autoArchiveEligibility({
+        index, record, config, now,
+        projectArchived: isProjectArchived(project),
+        hasLogEvidence: hasLogAnchors(projectKey, record.sessionId),
+      });
+      if (!eligibility.eligible) {
+        noteSkip(eligibility.reason, { sessionId: record.sessionId, projectKey });
+        continue;
+      }
+      if (activeTurns.has(record.sessionId)) {
+        noteSkip('active-turn', { sessionId: record.sessionId, projectKey });
+        continue;
+      }
+      if (activeRequestFor(base, { scope: 'session', projectKey, sessionId: record.sessionId }, now)) {
+        noteSkip('active-request', { sessionId: record.sessionId, projectKey });
+        continue;
+      }
+      scan.eligible += 1;
+      const parent = liveParentForProject(projectKey, now) || defaultParent;
       const created = createArchiveRequest({
-        paths: base, config, scope: 'session', projectKey: record.activeProjectKey, sessionId: record.sessionId,
+        paths: base, config, scope: 'session', projectKey, sessionId: record.sessionId,
         reason: autoArchiveReason(record, config), trigger: 'stale-auto', actor: 'auto', now, skipReasonValidation: true,
       });
       if (!created.ok) {
-        diagnostics.lastArchiveSkip = { at: nowIso(now), sessionId: record.sessionId, reason: created.status, error: created.error ?? null };
+        noteSkip(created.status, { sessionId: record.sessionId, projectKey, error: created.error ?? null });
         continue;
       }
-      if (created.duplicate) continue;
+      if (created.duplicate) {
+        noteSkip('duplicate-request', { sessionId: record.sessionId, projectKey });
+        continue;
+      }
       const task = startArchiveRun(created.request, parent, config, now);
-      if (!task) diagnostics.lastArchiveSkip = { at: nowIso(now), sessionId: record.sessionId, reason: 'budget-or-lock' };
+      if (!task) {
+        noteSkip('budget-or-lock', { sessionId: record.sessionId, projectKey });
+      } else {
+        scan.started += 1;
+        scan.stopReason = 'started';
+      }
       break;
     }
     return null;
@@ -828,6 +887,25 @@ export function apply(ctx, rawConfig = {}) {
     return health;
   }
 
+  function archiveQueueSummary(requests, now, running = null) {
+    const queued = requests.filter((r) => r.status === 'queued');
+    const active = requests.filter((r) => ['running', 'verifying'].includes(r.status));
+    let oldest = null;
+    for (const r of queued) {
+      const t = Date.parse(String(r.createdAt ?? ''));
+      if (Number.isFinite(t) && (oldest === null || t < oldest)) oldest = t;
+    }
+    return {
+      queued: queued.length,
+      active: active.length,
+      inMemoryRunning: Boolean(running),
+      staleAutoQueued: queued.filter((r) => r.trigger === 'stale-auto').length,
+      unbudgetedStaleQueued: queued.filter((r) => r.trigger === 'stale-auto' && !r.autoBudgetCounted).length,
+      oldestQueuedAt: oldest === null ? null : new Date(oldest).toISOString(),
+      oldestQueuedMinutes: oldest === null ? null : Math.max(0, Math.round((now.getTime() - oldest) / 60000)),
+    };
+  }
+
   function buildStatus() {
     if (!base) {
       return { ok: false, schema: 'dsh-workspace/status/v2', at: nowIso(new Date()), status: 'not-configured', plugin: { name, version: PLUGIN_VERSION }, error: vault.error ?? null, hint: notConfigured().hint };
@@ -885,10 +963,9 @@ export function apply(ctx, rawConfig = {}) {
     const lockRaw = readJson(base.lockFile, null);
     const allSessions = Object.values(sessionIndex.sessions).map(sessionView);
     const unrouted = unroutedSessions(sessionIndex).map(sessionView);
+    const archiveLedger = loadArchiveRequests(base, now);
     let active = 0;
     for (const e of entries) active += activeTurnsForProject(e.key);
-    let autoRunsToday = 0;
-    try { autoRunsToday = runtime.day === nowIso(now).slice(0, 10) ? Number(runtime.autoRunsToday) || 0 : Number(runtime.autoRunsToday) || 0; } catch { /* ignore */ }
     return {
       ok: true,
       schema: 'dsh-workspace/status/v2',
@@ -935,11 +1012,20 @@ export function apply(ctx, rawConfig = {}) {
         lastDecisions: Object.fromEntries(lastDecisionByProject),
         lastAutoStartAt: diagnostics.lastAutoStartAt,
         lastAutoResult: diagnostics.lastAutoResult,
+        budget: { day: runtime.day, ...curatorAutoBudget(config, runtime), lastAt: runtime.lastCuratorAutoAt },
         runtime,
       },
       lock: lockRaw ? { runId: lockRaw.runId ?? null, trigger: lockRaw.trigger ?? null, startedAt: lockRaw.startedAt ?? null, expiresAt: lockRaw.expiresAt ?? null } : null,
       archive: {
         running: archiveRunning ? { ...archiveRunning } : null,
+        autoSessionArchive: config.archive?.autoSessionArchive !== false,
+        budget: { day: runtime.day, ...archiveAutoBudget(config, runtime), lastAt: runtime.lastArchiveAutoAt },
+        queue: archiveQueueSummary(archiveLedger.requests, now, archiveRunning),
+        lastScan: diagnostics.lastArchiveScan
+          ? { ...diagnostics.lastArchiveScan, skipReasons: { ...diagnostics.lastArchiveScan.skipReasons } }
+          : null,
+        skipReasons: diagnostics.lastArchiveScan ? { ...diagnostics.lastArchiveScan.skipReasons } : {},
+        lockBusy: Boolean(lockRaw),
         lastStartAt: diagnostics.lastArchiveStartAt ?? null,
         lastResult: diagnostics.lastArchiveResult ?? null,
         lastSkip: diagnostics.lastArchiveSkip ?? null,
@@ -954,7 +1040,7 @@ export function apply(ctx, rawConfig = {}) {
     const blocked = ensureReady();
     if (blocked) return blocked;
     const now = new Date();
-    const { config } = loadConfig(base);
+    const { config, warnings } = loadConfig(base);
     const scope = args?.scope === 'project' ? 'project' : 'global';
     if (scope === 'project') {
       const registry = loadRegistry(base);
@@ -971,23 +1057,46 @@ export function apply(ctx, rawConfig = {}) {
       const pp = projectPaths(base, project.key);
       const pending = readPending(pp);
       const health = computeHealth(pp, config, pending, now);
+      const runtime = loadRuntime(base, now);
       return {
         ...health, ok: true, scope: 'project', project: { key: project.key, title: project.title ?? project.key },
         plugin: { name, version: PLUGIN_VERSION },
         mnemon: detectMnemon(config, process.env),
-        auto: { enabled: config.enabled !== false && config.triggers?.auto === true, running: runningProjectKey === project.key, activeTurns: activeTurnsForProject(project.key) },
+        configWarnings: warnings,
+        auto: {
+          enabled: config.enabled !== false && config.triggers?.auto === true,
+          running: runningProjectKey === project.key, activeTurns: activeTurnsForProject(project.key),
+          budget: { day: runtime.day, ...curatorAutoBudget(config, runtime), lastAt: runtime.lastCuratorAutoAt },
+        },
       };
     }
     const health = aggregateGlobalHealth(config, now);
+    const runtime = loadRuntime(base, now);
+    const archiveLedger = loadArchiveRequests(base, now);
     return {
       ...health, ok: true, scope: 'global',
       plugin: { name, version: PLUGIN_VERSION },
       mnemon: detectMnemon(config, process.env),
+      configWarnings: warnings,
       auto: {
         enabled: config.enabled !== false && config.triggers?.auto === true,
         running: runningProjectKey !== null, runningProject: runningProjectKey,
         activeTurns: totalActiveTurns(), lastSweepAt: diagnostics.lastSweepAt,
         lastAutoStartAt: diagnostics.lastAutoStartAt, lastAutoResult: diagnostics.lastAutoResult,
+        budget: { day: runtime.day, ...curatorAutoBudget(config, runtime), lastAt: runtime.lastCuratorAutoAt },
+      },
+      archive: {
+        enabled: config.enabled !== false && config.archive?.autoSessionArchive !== false,
+        running: archiveRunning ? { ...archiveRunning } : null,
+        budget: { day: runtime.day, ...archiveAutoBudget(config, runtime), lastAt: runtime.lastArchiveAutoAt },
+        queue: archiveQueueSummary(archiveLedger.requests, now, archiveRunning),
+        lastScan: diagnostics.lastArchiveScan
+          ? { ...diagnostics.lastArchiveScan, skipReasons: { ...diagnostics.lastArchiveScan.skipReasons } }
+          : null,
+        skipReasons: diagnostics.lastArchiveScan ? { ...diagnostics.lastArchiveScan.skipReasons } : {},
+        lastStartAt: diagnostics.lastArchiveStartAt ?? null,
+        lastResult: diagnostics.lastArchiveResult ?? null,
+        lastSkip: diagnostics.lastArchiveSkip ?? null,
       },
     };
   }
@@ -1002,6 +1111,9 @@ export function apply(ctx, rawConfig = {}) {
       status: r.status, createdAt: r.createdAt, updatedAt: r.updatedAt,
       startedAt: r.startedAt ?? null, finishedAt: r.finishedAt ?? null,
       runId: r.runId ?? null, archivePath: r.archivePath ?? null, error: r.error ?? null,
+      autoAttemptCounted: r.autoAttemptCounted === true,
+      autoBudgetCounted: r.autoBudgetCounted === true,
+      autoBudgetDay: r.autoBudgetDay ?? null,
     };
   }
 
@@ -1149,9 +1261,20 @@ export function apply(ctx, rawConfig = {}) {
         if (method !== 'GET') return sendJson(res, 405, { ok: false, status: 'method-not-allowed', error: 'GET only' });
         const now = new Date();
         const requests = base ? recentArchiveRequests(base, 20, now) : [];
+        const { config, warnings } = base ? loadConfig(base) : { config: null, warnings: [] };
+        const runtime = base ? loadRuntime(base, now) : null;
+        const ledger = base ? loadArchiveRequests(base, now) : { requests: [] };
         return sendJson(res, 200, {
           ok: true, schema: 'dsh-workspace/archive-status/v1', at: nowIso(now),
           running: archiveRunning ? { ...archiveRunning } : null,
+          autoSessionArchive: config ? config.archive?.autoSessionArchive !== false : null,
+          budget: runtime ? { day: runtime.day, ...archiveAutoBudget(config, runtime), lastAt: runtime.lastArchiveAutoAt } : null,
+          queue: archiveQueueSummary(ledger.requests, now, archiveRunning),
+          lastScan: diagnostics.lastArchiveScan
+            ? { ...diagnostics.lastArchiveScan, skipReasons: { ...diagnostics.lastArchiveScan.skipReasons } }
+            : null,
+          skipReasons: diagnostics.lastArchiveScan ? { ...diagnostics.lastArchiveScan.skipReasons } : {},
+          configWarnings: warnings,
           requests: requests.map(requestView),
         });
       }

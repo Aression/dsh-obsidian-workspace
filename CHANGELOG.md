@@ -2,6 +2,17 @@
 
 本项目遵循语义化版本；日期为本地验证日期（Asia/Shanghai）。
 
+## [Unreleased]
+
+### Changed
+
+- **自动预算与冷却拆分**：`triggers.maxAutoRunsPerDay` 只用于 curator，新增 `archive.maxAutoRunsPerDay`（默认 6）专用于过期自动归档；`runtime.json` 分别记录 `curatorRunsToday` / `archiveRunsToday` 与各自时间戳，旧账本 `autoRunsToday` 兼容为 curator 计数。
+- **归档预算锁后扣费**：过期自动归档在拿到全局单飞锁后才检查并扣减每日预算，锁忙或预算用尽退回 `queued` 不扣费；请求记录 `autoBudgetCounted` 防止排队重试重复扣减。
+- **自动候选过滤**：过期自动归档跳过 `turnCount < 1`、无日志锚点、所属项目已归档的会话；手动归档不受影响。
+- **诊断与告警**：`workspace_keeper_status`、`workspace_keeper_health` 与 `/archive-status` 暴露 `auto.budget`、`archive.budget` / `queue` / `skipReasons` / `lastScan`、`configWarnings`；预算或阈值被设为 0 等无效配置会给出告警。
+- **会话 tag 解析修复**：`sessionTagFromSessionId` 与捕获侧一致（先剥离 `session[-_]`，过滤非字母数字后取前 8 位），避免日志锚点匹配失败。
+- 单测更新为 **27/27**，新增锁后扣费/重试幂等与候选过滤/配置告警场景。
+
 ## [0.3.0] — 2026-12-25
 
 v0.3 把「1 个 DSH Workspace = 1 个项目」推进为「项目是逻辑实体，每个 session 归属于一个项目」，并把归档改为「阶段摘要 → 独立只读 verifier → 代码合同校验 → 可追溯落盘」。#1–#8 已实现，#9 的验收、文档与真实 Desktop 测试已完成；已发布 GitHub Release 与 tag `v0.3.0`。详细设计见 [docs/plans/v0.3-plan.md](docs/plans/v0.3-plan.md)、归属契约见 [docs/design/归属与路由.md](docs/design/归属与路由.md)、归档规则见 [归档/README.md](归档/README.md)。

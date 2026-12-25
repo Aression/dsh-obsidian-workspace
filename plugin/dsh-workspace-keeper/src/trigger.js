@@ -28,8 +28,12 @@ export function evaluateAutoTrigger({ pending = [], state = {}, config = {}, run
   // v0.2: auto-run budget and cooldown are profile-global (one vault, many
   // tracked DSH workspaces), so a shared runtime ledger wins over the legacy
   // per-project counter when supplied. Without it the old behaviour remains.
+  // The curator owns curatorRunsToday / lastCuratorAutoAt; archive
+  // counters and timestamps must not consume curator budget or cooldown.
   const runsToday = runtime
-    ? (runtime.day === day ? Number(runtime.autoRunsToday ?? 0) : 0)
+    ? (runtime.curatorRunsToday != null
+      ? Number(runtime.curatorRunsToday) || 0
+      : (runtime.day === day ? Number(runtime.autoRunsToday ?? 0) : 0))
     : (state?.triggers?.autoRunsDay === day ? Number(state?.triggers?.autoRunsToday ?? 0) : 0);
   const detail = {
     pendingCount: pending.length,
@@ -48,9 +52,15 @@ export function evaluateAutoTrigger({ pending = [], state = {}, config = {}, run
 
   if (runsToday >= Number(t.maxAutoRunsPerDay ?? 0)) return stop('daily-limit');
 
-  const lastAttempt = Math.max(ts(state?.triggers?.lastAutoAttemptAt), ts(runtime?.lastAutoAttemptAt));
-  const lastRun = Math.max(ts(state?.triggers?.lastRunAt), ts(runtime?.lastAutoRunAt));
-  const last = Math.max(lastAttempt, lastRun);
+  const curatorTs = (value) => {
+    const t = ts(value);
+    return Number.isFinite(t) ? t : 0;
+  };
+  const runtimeCuratorAt = runtime ? runtime.lastCuratorAutoAt : null;
+  const runtimeLast = runtime
+    ? Math.max(curatorTs(runtimeCuratorAt ?? runtime.lastAutoAttemptAt), curatorTs(runtimeCuratorAt ?? runtime.lastAutoRunAt))
+    : 0;
+  const last = Math.max(ts(state?.triggers?.lastAutoAttemptAt), ts(state?.triggers?.lastRunAt), runtimeLast);
   const cooldownMs = Number(t.cooldownMinutes ?? 0) * 60000;
   if (last && nowMs - last < cooldownMs) {
     detail.cooldownRemainingMinutes = Math.ceil((cooldownMs - (nowMs - last)) / 60000);

@@ -491,8 +491,11 @@ test('auto trigger fires after turn/end, runs a silent curator and updates the g
     const base = workspacePaths(vault.root);
     const runtime = loadRuntime(base);
     assert.equal(runtime.autoRunsToday, 1);
+    assert.equal(runtime.curatorRunsToday, 1);
+    assert.equal(runtime.archiveRunsToday, 0);
     assert.ok(runtime.lastAutoRunAt);
     assert.ok(runtime.lastAutoAttemptAt);
+    assert.ok(runtime.lastCuratorAutoAt);
     const project = listProjects(loadRegistry(base))[0];
     const pp = projectPaths(base, project.key);
     const st = loadState(pp);
@@ -541,6 +544,34 @@ test('auto-budget uses the global runtime (daily limit + cooldown)', () => {
     runtime: { day, autoRunsToday: 1, lastAutoAttemptAt: new Date(nowMs - 3600000).toISOString() },
   });
   assert.equal(allowed.run, true);
+
+  // archive usage/timestamps must not consume curator budget or cooldown.
+  const archiveDoesNotBlockCurator = evaluateAutoTrigger({
+    ...base,
+    runtime: {
+      day, autoRunsToday: 6, curatorRunsToday: 1, archiveRunsToday: 5,
+      lastArchiveAutoAt: new Date(nowMs - 1000).toISOString(),
+    },
+  });
+  assert.equal(archiveDoesNotBlockCurator.run, true);
+  assert.equal(archiveDoesNotBlockCurator.detail.runsToday, 1);
+
+  const curatorUsesOwnCooldown = evaluateAutoTrigger({
+    ...base,
+    runtime: {
+      day, curatorRunsToday: 1, archiveRunsToday: 0,
+      lastCuratorAutoAt: new Date(nowMs - 1000).toISOString(),
+    },
+  });
+  assert.equal(curatorUsesOwnCooldown.run, false);
+  assert.equal(curatorUsesOwnCooldown.reason, 'cooldown');
+
+  const curatorUsesOwnLimit = evaluateAutoTrigger({
+    ...base,
+    runtime: { day, curatorRunsToday: 5, archiveRunsToday: 0, autoRunsToday: 5 },
+  });
+  assert.equal(curatorUsesOwnLimit.run, false);
+  assert.equal(curatorUsesOwnLimit.reason, 'daily-limit');
 });
 
 test('missing vault configuration is reported without throwing; auto trigger needs a live top-level agent', async () => {

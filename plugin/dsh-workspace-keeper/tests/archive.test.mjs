@@ -5,6 +5,7 @@ import path from 'node:path';
 import { apply } from '../index.js';
 import { workspacePaths, loadConfig } from '../src/workspace.js';
 import { loadRegistry, projectPaths, loadRuntime } from '../src/projects.js';
+import { acquireLock, releaseLock } from '../src/keeper.js';
 import { loadSessionIndex, saveSessionIndex } from '../src/sessions.js';
 import {
   loadArchiveRequests, appendIndexRow, plannedArchiveDir,
@@ -46,8 +47,8 @@ function listArchiveFiles(root) {
   return out.sort();
 }
 
-function testEnv({ archive = {}, triggers = {}, agentIds = [SA], subagents, live = true } = {}) {
-  const vault = makeVault({ archive, triggers });
+function testEnv({ archive = {}, triggers = {}, agentIds = [SA], subagents, live = true, capture = {} } = {}) {
+  const vault = makeVault({ archive, triggers, capture });
   const ws = makeWorkspace();
   const agents = agentIds.map((id) => makeAgent(ws.root, id));
   const subs = subagents ?? archiveSubagents();
@@ -437,6 +438,10 @@ test('stale auto archive: expired + later session archives once with laterContex
 
       const runtime = loadRuntime(base);
       assert.equal(runtime.autoRunsToday, 1);
+      assert.equal(runtime.archiveRunsToday, 1);
+      assert.equal(runtime.curatorRunsToday, 0);
+      assert.ok(runtime.lastArchiveAutoAt);
+      assert.equal(runtime.lastCuratorAutoAt, null);
 
       // Second sweep does not re-archive or create another request.
       api.processArchiveQueue('test');
@@ -918,4 +923,187 @@ test('archive pure helpers: index append, target conflict suffix, strict verdict
   });
   assert.deepEqual(clean.problems, []);
   assert.deepEqual(clean.sourceLinks, ['[[记录/日志/k/2026-12-25#a]]']);
+});
+
+test('stale auto budget: lock-busy retry does not charge; charge happens once after lock and separately from curator', async () => {
+  const env = testEnv({
+    agentIds: [SA, SB],
+    archive: { maxAutoRunsPerDay: 1 },
+    triggers: { maxAutoRunsPerDay: 1 },
+  });
+  const { ws, agents: [a, b], h, api, base } = env;
+  try {
+    const created = await routeCreate(h, a, 'Alpha 预算拆分');
+    const key = created.project.key;
+    assert.equal((await routeAttach(h, b, key)).ok, true);
+    sendTurn(h, ws.root, 1, { sessionId: SA, user: '旧会话完成了方案。', assistant: '已记录方案。' });
+    sendTurn(h, ws.root, 1, { sessionId: SB, user: '后续会话继续项目。', assistant: '收到。' });
+    const now = Date.now();
+    const index = loadSessionIndex(base);
+    index.sessions[SA].startedAt = new Date(now - 10 * 86400000).toISOString();
+    index.sessions[SA].firstSeenAt = index.sessions[SA].startedAt;
+    index.sessions[SA].lastActivityAt = new Date(now - 8 * 86400000).toISOString();
+    index.sessions[SB].startedAt = new Date(now - 3600000).toISOString();
+    index.sessions[SB].lastActivityAt = new Date(now - 600000).toISOString();
+    saveSessionIndex(base, index);
+
+    const held = acquireLock(base, {
+      runId: 'manual-other-run', trigger: 'manual', reason: 'test lock', nowMs: now, ttlMs: 600000,
+    });
+    assert.equal(held.ok, true, JSON.stringify(held));
+
+    api.processArchiveQueue('test');
+    await waitFor(() => {
+      const reqs = loadArchiveRequests(base).requests;
+      return reqs.length === 1 && reqs[0].status === 'queued'
+        && api.archiveRunning === null && api.diagnostics.lastArchiveResult?.status === 'queued';
+    });
+    let runtime = loadRuntime(base);
+    assert.equal(runtime.archiveRunsToday, 0);
+    assert.equal(runtime.curatorRunsToday, 0);
+    assert.equal(runtime.autoRunsToday, 0);
+    assert.equal(runtime.lastArchiveAutoAt, null);
+    assert.equal(loadArchiveRequests(base).requests[0].autoBudgetCounted, false);
+    assert.equal(loadArchiveRequests(base).requests[0].autoAttemptCounted, false);
+
+    const status = await tool(h, 'workspace_keeper_status', {}, a);
+    assert.equal(status.archive.budget.used, 0);
+    assert.equal(status.archive.budget.max, 1);
+    assert.equal(status.archive.budget.remaining, 1);
+    assert.equal(status.archive.queue.queued, 1);
+    assert.equal(status.archive.queue.staleAutoQueued, 1);
+    assert.equal(status.archive.queue.unbudgetedStaleQueued, 1);
+    assert.ok(status.archive.queue.oldestQueuedAt);
+    assert.ok(status.archive.queue.oldestQueuedMinutes >= 0);
+
+    releaseLock(base, 'manual-other-run');
+    api.processArchiveQueue('test');
+    await waitFor(() => ['archived', 'failed'].includes(loadSessionIndex(base).sessions[SA].archive.state));
+    assert.equal(loadSessionIndex(base).sessions[SA].archive.state, 'archived');
+    runtime = loadRuntime(base);
+    assert.equal(runtime.archiveRunsToday, 1);
+    assert.equal(runtime.curatorRunsToday, 0);
+    assert.equal(runtime.autoRunsToday, 1);
+    assert.ok(runtime.lastArchiveAutoAt);
+    assert.equal(runtime.lastArchiveProject, key);
+    assert.equal(runtime.lastCuratorAutoAt, null);
+    assert.equal(runtime.lastAutoAttemptAt, null);
+    const req = loadArchiveRequests(base).requests[0];
+    assert.equal(req.autoBudgetCounted, true);
+    assert.equal(req.autoAttemptCounted, true);
+    assert.equal(req.autoBudgetDay, localDay(new Date()));
+
+    api.processArchiveQueue('test');
+    await sleep(120);
+    assert.equal(loadArchiveRequests(base).requests.length, 1);
+  } finally { env.cleanup(); }
+});
+
+test('stale auto filters: skips zero-turn, no-log-anchor, and archived-project sessions; exposes diagnostics and config warnings', async () => {
+  // Zero-turn session: no auto request, reason counted in status diagnostics.
+  {
+    const env = testEnv({ agentIds: [SA, SB] });
+    const { ws, agents: [a, b], h, api, base } = env;
+    try {
+      const created = await routeCreate(h, a, 'Alpha 零回合');
+      const key = created.project.key;
+      assert.equal((await routeAttach(h, b, key)).ok, true);
+      sendTurn(h, ws.root, 1, { sessionId: SB, user: '后续会话有回合。', assistant: '好。' });
+      const now = Date.now();
+      const index = loadSessionIndex(base);
+      index.sessions[SA].startedAt = new Date(now - 10 * 86400000).toISOString();
+      index.sessions[SA].firstSeenAt = index.sessions[SA].startedAt;
+      index.sessions[SA].lastActivityAt = new Date(now - 8 * 86400000).toISOString();
+      assert.equal(index.sessions[SA].turnCount, 0);
+      index.sessions[SB].startedAt = new Date(now - 3600000).toISOString();
+      index.sessions[SB].lastActivityAt = new Date(now - 600000).toISOString();
+      saveSessionIndex(base, index);
+
+      api.processArchiveQueue('test');
+      await sleep(120);
+      assert.equal(loadArchiveRequests(base).requests.length, 0);
+      const status = await tool(h, 'workspace_keeper_status', {}, a);
+      assert.equal(status.archive.skipReasons['no-turns'], 1);
+      assert.equal(status.archive.lastScan.evaluated, 2);
+      assert.equal(status.archive.lastScan.eligible, 0);
+      assert.equal(status.archive.lastScan.started, 0);
+      assert.equal(status.archive.lastScan.source, 'test');
+    } finally { env.cleanup(); }
+  }
+
+  // Capture disabled: turn exists but no log anchor -> skipped.
+  {
+    const env = testEnv({ agentIds: [SA, SB], capture: { enabled: false } });
+    const { ws, agents: [a, b], h, api, base } = env;
+    try {
+      const created = await routeCreate(h, a, 'Alpha 无日志');
+      const key = created.project.key;
+      assert.equal((await routeAttach(h, b, key)).ok, true);
+      sendTurn(h, ws.root, 1, { sessionId: SA, user: '早期会话没有日志。', assistant: '好。' });
+      sendTurn(h, ws.root, 1, { sessionId: SB, user: '后续会话没有日志。', assistant: '好。' });
+      const now = Date.now();
+      const index = loadSessionIndex(base);
+      index.sessions[SA].startedAt = new Date(now - 10 * 86400000).toISOString();
+      index.sessions[SA].firstSeenAt = index.sessions[SA].startedAt;
+      index.sessions[SA].lastActivityAt = new Date(now - 8 * 86400000).toISOString();
+      index.sessions[SB].startedAt = new Date(now - 3600000).toISOString();
+      index.sessions[SB].lastActivityAt = new Date(now - 600000).toISOString();
+      assert.equal(index.sessions[SA].turnCount, 1);
+      saveSessionIndex(base, index);
+
+      api.processArchiveQueue('test');
+      await sleep(120);
+      assert.equal(loadArchiveRequests(base).requests.length, 0);
+      const status = await tool(h, 'workspace_keeper_status', {}, a);
+      assert.equal(status.archive.skipReasons['no-log-anchors'], 1);
+    } finally { env.cleanup(); }
+  }
+
+  // Archived project: its open sessions are not auto archived.
+  {
+    const env = testEnv({ agentIds: [SA, SB] });
+    const { ws, agents: [a, b], h, api, base } = env;
+    try {
+      const created = await routeCreate(h, a, 'Alpha 已收尾');
+      const key = created.project.key;
+      assert.equal((await routeAttach(h, b, key)).ok, true);
+      sendTurn(h, ws.root, 1, { sessionId: SA, user: '早期会话内容。', assistant: '好。' });
+      sendTurn(h, ws.root, 1, { sessionId: SB, user: '后续会话内容。', assistant: '好。' });
+      const now = Date.now();
+      const index = loadSessionIndex(base);
+      index.sessions[SA].startedAt = new Date(now - 10 * 86400000).toISOString();
+      index.sessions[SA].firstSeenAt = index.sessions[SA].startedAt;
+      index.sessions[SA].lastActivityAt = new Date(now - 8 * 86400000).toISOString();
+      index.sessions[SB].startedAt = new Date(now - 3600000).toISOString();
+      index.sessions[SB].lastActivityAt = new Date(now - 600000).toISOString();
+      saveSessionIndex(base, index);
+
+      const closed = await tool(h, 'workspace_project_close', { reason: '用户说项目结束归档' }, a);
+      assert.equal(closed.ok, true, JSON.stringify(closed));
+      assert.equal(closed.status, 'archived');
+      api.processArchiveQueue('test');
+      await sleep(150);
+      const stale = loadArchiveRequests(base).requests.filter((r) => r.trigger === 'stale-auto');
+      assert.equal(stale.length, 0);
+      assert.equal(loadSessionIndex(base).sessions[SA].status, 'open');
+      const status = await tool(h, 'workspace_keeper_status', {}, a);
+      assert.equal(status.archive.skipReasons['project-archived'], 2);
+    } finally { env.cleanup(); }
+  }
+
+  // Zero archive budget: status/health expose warnings and zero remaining budget.
+  {
+    const env = testEnv({ agentIds: [SA], archive: { maxAutoRunsPerDay: 0 } });
+    const { h, agents: [a] } = env;
+    try {
+      const status = await tool(h, 'workspace_keeper_status', {}, a);
+      assert.ok(status.configWarnings.some((w) => w.includes('archive.maxAutoRunsPerDay=0')), JSON.stringify(status.configWarnings));
+      assert.equal(status.archive.budget.max, 0);
+      assert.equal(status.archive.budget.remaining, 0);
+      const health = await tool(h, 'workspace_keeper_health', { scope: 'global' }, a);
+      assert.ok(health.configWarnings.some((w) => w.includes('archive.maxAutoRunsPerDay=0')), JSON.stringify(health.configWarnings));
+      assert.equal(health.archive.budget.max, 0);
+      assert.equal(health.archive.enabled, true);
+    } finally { env.cleanup(); }
+  }
 });

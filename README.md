@@ -124,7 +124,7 @@ Obsidian → **打开文件夹作为仓库** → 选仓库根目录。左侧应�
 
 ## 验证状态
 
-- 单元测试 **25/25** 通过（`cd plugin/dsh-workspace-keeper && npm run check && npm test`）。
+- 单元测试 **27/27** 通过（`cd plugin/dsh-workspace-keeper && npm run check && npm test`）。
 - 真实 DSH 0.3.0-rc.5 Desktop E2E 已通过：看板 API、同源校验、真实会话归档与项目收尾归档、侧边栏看板与归档弹窗校验/取消；真实 vault 切换正常。
 - 尚未在真实 Desktop 长会话验证自动 curator/自动触发与真实 7 天过期自动归档；路由首模型 step、mnemon recall 与 Linux/macOS/CI 仍待验证。
 - 当前为 **v0.3.0**，已发布 GitHub Release 与 tag `v0.3.0`。

@@ -18,8 +18,8 @@ import {
 } from './util.js';
 import { workspacePaths, appendJournal } from './workspace.js';
 import {
-  TASK_CLOSED, isProjectArchived, listTasks, loadRegistry, markProjectArchive, projectPaths,
-  resetProjectArchiveState, syncProjectReadmeArchive,
+  TASK_CLOSED, isProjectArchived, listTasks, loadRegistry, loadRuntime, markProjectArchive,
+  projectPaths, resetProjectArchiveState, saveRuntime, syncProjectReadmeArchive,
 } from './projects.js';
 import {
   anchorsForSession, anchorExcerpt, parseProjectLogAnchors,
@@ -729,6 +729,8 @@ export function loadArchiveRequests(paths, now = new Date()) {
       archivePath: r.archivePath ?? null,
       error: r.error ?? null,
       autoAttemptCounted: r.autoAttemptCounted === true,
+      autoBudgetCounted: r.autoBudgetCounted === true,
+      autoBudgetDay: typeof r.autoBudgetDay === 'string' ? r.autoBudgetDay : null,
     }));
   ledger.updatedAt = typeof raw.updatedAt === 'string' ? raw.updatedAt : ledger.updatedAt;
   return ledger;
@@ -836,6 +838,8 @@ export function createArchiveRequest(input = {}) {
     archivePath: null,
     error: null,
     autoAttemptCounted: false,
+    autoBudgetCounted: false,
+    autoBudgetDay: null,
   };
   const ledger = loadArchiveRequests(paths, now);
   ledger.requests.push(request);
@@ -917,6 +921,29 @@ export async function runArchive(options = {}) {
   try {
     if (request.trigger === 'stale-auto' && request.scope === 'session') {
       const ledgerNow = loadArchiveRequests(paths, started).requests.find((r) => r.requestId === request.requestId);
+      if (!ledgerNow?.autoBudgetCounted) {
+        const runtime = loadRuntime(paths, started);
+        const max = Math.max(0, Math.round(Number(config?.archive?.maxAutoRunsPerDay ?? 6)));
+        if (Number(runtime.archiveRunsToday || 0) >= max) {
+          const now = makeNow();
+          updateArchiveRequest(paths, request.requestId, {
+            status: 'queued', error: 'daily-limit: ' + max, startedAt: null,
+          }, now);
+          mirror({ state: 'queued', requestId: request.requestId, runId: null, error: null }, now);
+          return {
+            ok: true, status: 'queued', requestId: request.requestId, runId: null,
+            reason: 'daily-limit', message: '每日自动归档预算已用完，请求已排队。',
+          };
+        }
+        runtime.archiveRunsToday = Number(runtime.archiveRunsToday || 0) + 1;
+        runtime.autoRunsToday = Number(runtime.curatorRunsToday || 0) + runtime.archiveRunsToday;
+        runtime.lastArchiveAutoAt = nowIso(started);
+        runtime.lastArchiveProject = request.projectKey;
+        saveRuntime(paths, runtime, started);
+        updateArchiveRequest(paths, request.requestId, {
+          autoBudgetCounted: true, autoBudgetDay: localDay(started),
+        }, started);
+      }
       if (!ledgerNow?.autoAttemptCounted) {
         incrementSessionAutoAttempt(paths, request.sessionId, started);
         updateArchiveRequest(paths, request.requestId, { autoAttemptCounted: true }, started);

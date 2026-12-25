@@ -68,7 +68,7 @@ DSH 顶层会话（turn/start → 消息/工具 → turn/end）
 - **健康信号**：仍为 11 项 v2 指标 + `band: steady | watch | strained`；session 过期天数、归档状态与请求由 `workspace_keeper_status` 与看板（`board/v1`）派生，不新增 health 指标。
 - **自动整理**：与前版相同阈值/冷却/全局每日预算；只对有活着的**已归属**顶层会话的项目触发。未归属会话不启动 curator。
 - **手动整理**：`workspace_keeper_run` 只操作当前会话归属项目；未路由或 target 不一致会被拒绝；**只整理、不归档**。
-- **归档流水线**：与 curator 共用单飞锁；`archive.*` 配置控制过期天数、laterContext、字数限制、理由长度与作者/verifier 超时。过期自动归档需“7 天无活动 + 同项目有后续 session + 未 crossProject + 自动尝试未达上限”，缺 live 已归属会话时保持 `queued`；消耗全局每日自动预算。
+- **归档流水线**：与 curator 共用单飞锁；`archive.*` 配置控制过期天数、laterContext、字数限制、理由长度、作者/verifier 超时与独立的每日归档预算 `maxAutoRunsPerDay`。过期自动归档需“7 天无活动 + 同项目有后续 session + 未 crossProject + `turnCount ≥ 1` + 有日志锚点 + 项目未归档 + 自动尝试未达上限”，缺 live 已归属会话或预算用尽时保持 `queued`；预算在拿到锁后扣费，排队重试不重复扣。
 - **看板**：`client/client.js` 通过 `sidebar.panellist` 与 `main` 注册「项目」/「工作区看板」，3 秒轮询 `board`；归档弹窗强制理由，提交 `POST /archive`，展示真实状态与失败原因。
 
 ## 十一个工具
@@ -98,7 +98,8 @@ DSH 顶层会话（turn/start → 消息/工具 → turn/end）
 | `triggers.idleMinutes` / `minPendingForIdle` | `20` / `1` | 项目距上次活动多久算空闲，以及空闲触发至少要有的 pending 数。 |
 | `triggers.maxPending` | `20` | 项目 pending 达到该值就触发（不等空闲）。 |
 | `triggers.cooldownMinutes` | `20` | 两次自动运行的最小间隔。 |
-| `triggers.maxAutoRunsPerDay` | `6` | **全局**每日自动预算（`.dsh-workspace/runtime.json`）。 |
+| `triggers.maxAutoRunsPerDay` | `6` | **全局** curator 每日自动预算（`.dsh-workspace/runtime.json`）；与归档预算独立。 |
+| `archive.maxAutoRunsPerDay` | `6` | **全局**过期自动归档每日预算；在拿到单飞锁后才扣费，排队重试不重复扣。 |
 | `triggers.sweepIntervalSeconds` | `60` | 每项目评估节流（下限 15 秒；内部定时器每 15 秒扫一次）。 |
 | `triggers.subagentTimeoutMinutes` | `8` | 单轮 curator 超时（1–60 分钟）；超时整轮回滚。 |
 
@@ -108,11 +109,11 @@ DSH 顶层会话（turn/start → 消息/工具 → turn/end）
 
 全局互斥锁 → 运行前内容快照/备份 → curator 只写 `记录/收件箱/**`、`记录/主题/**`、`项目/<当前key>/**`（含本项目 README 与任务）、`协作/**` → 机器回执 `keeper-result`（`dsh-workspace/result/v1`，`archives` 必须为 `[]`）→ 磁盘 diff 校验 → 成功才消费 pending/写 task bindings；违规/缺回执/账本改动/越界写归档/超时回滚，新文件移入 `.dsh-workspace/quarantine/<runId>/`，不直接删除。`sessions.json` / `routing.jsonl` / `staging/` 与其他运行时账本一样被排除在内容快照外，curator 不得改 `.dsh-workspace/**`。
 
-**归档流水线**：`createArchiveRequest` → `runArchive`：`running` 冻结 evidence（`S*` 来源 + `L*` laterContext）→ 独立 author 子代理输出 `archive-candidate` → `verifying` 全新只读 verifier 一次性输出 `archive-verdict` → 代码合同校验 → `pass` 才 `commitArchive`（归档说明 + 索引行 + 状态/README frontmatter 原子落盘）；任何失败/超时/违规调用 `fail()`：不落盘、不改状态、写 `failed` 与错误。`skipped` 仅用于重置未完成请求。旧 v0.2 归档（含 `快照/`）保持可读。
+**归档流水线**：`createArchiveRequest` → `runArchive`：`running` 冻结 evidence（`S*` 来源 + `L*` laterContext）→ 独立 author 子代理输出 `archive-candidate` → `verifying` 全新只读 verifier 一次性输出 `archive-verdict` → 代码合同校验 → `pass` 才 `commitArchive`（归档说明 + 索引行 + 状态/README frontmatter 原子落盘）；任何失败/超时/违规调用 `fail()`：不落盘、不改状态、写 `failed` 与错误。`skipped` 仅用于重置未完成请求。旧 v0.2 归档（含 `快照/`）保持可读。过期自动归档候选还会跳过 `turnCount < 1`、无日志锚点、项目已归档的会话；`archive.maxAutoRunsPerDay` 在拿到全局锁后才扣费，排队重试不重复扣。`workspace_keeper_status` / `workspace_keeper_health` 与 `/archive-status` 暴露 `auto.budget`、`archive.budget`、`queue`、`skipReasons`、`lastScan` 与 `configWarnings`。
 
 ## 配置
 
-行为配置在每个 vault 的 `.dsh-workspace/config.json`；字段默认值与夹取见 [`src/defaults.js`](src/defaults.js)。`vaultRoot` 只在 profile 配置 / `DSH_WORKSPACE_VAULT`。路由候选上限固定 5，staging 不过期丢弃，迁移自动执行。v0.3 新增 `archive.*` 默认值：`sessionStaleDays:7`、`laterSessionsMax:3`、`laterAnchorsPerSession:2`、`autoSessionArchive:true`、`autoAttemptsPerSession:1`、`summarySoftLimit:1800`、`summaryHardLimit:3000`、`reasonMinChars:4`、`reasonMaxChars:500`、`authorTimeoutMinutes:6`、`verifierTimeoutMinutes:4`。
+行为配置在每个 vault 的 `.dsh-workspace/config.json`；字段默认值与夹取见 [`src/defaults.js`](src/defaults.js)。`vaultRoot` 只在 profile 配置 / `DSH_WORKSPACE_VAULT`。路由候选上限固定 5，staging 不过期丢弃，迁移自动执行。v0.3 新增 `archive.*` 默认值：`sessionStaleDays:7`、`laterSessionsMax:3`、`laterAnchorsPerSession:2`、`autoSessionArchive:true`、`autoAttemptsPerSession:1`、`maxAutoRunsPerDay:6`、`summarySoftLimit:1800`、`summaryHardLimit:3000`、`reasonMinChars:4`、`reasonMaxChars:500`、`authorTimeoutMinutes:6`、`verifierTimeoutMinutes:4`。
 
 常用：`enabled`、`capture.*`（开关/截断/排除）、`triggers.*`（见上）、`tracking.excludePaths` / `excludeWorkspaceIds`（仍用于排除跟踪；不是归属依据）、`health.*`、`curator.maxPendingInPacket` / `agentPreset`、`mnemon.*`。修改行为配置后每次事件/扫描会重读；`vaultRoot` 改动需重启。
 
@@ -167,10 +168,10 @@ node scripts/migrate.mjs rollback --root D:\path\to\vault   # 默认取最近一
 ```powershell
 cd plugin/dsh-workspace-keeper
 npm run check   # node --check index.js + client + sessions/archive/logs/migrate + CLI
-npm test        # node --test tests/*.test.mjs（25 个测试）
+npm test        # node --test tests/*.test.mjs（27 个测试）
 ```
 
-2026-12-25 本机（Windows，Node 22.23.1）：`npm run check` 退出码 0；`npm test` **25/25** 通过。覆盖：既有 v0.2 场景（多工作区、任务/绑定/digest、curator 提交与回滚、自动触发、预算、缺配置、写范围；归属改为显式路由）、8 个归属/路由/迁移/回滚/运行时账本守卫场景，以及 8 个归档场景（证据与候选合同、verifier pass/fail/超时、session/project close、过期自动归档与 laterContext、`L*` 不可当证据、失败不改状态、幂等）。
+2026-12-25 本机（Windows，Node 22.23.1）：`npm run check` 退出码 0；`npm test` **27/27** 通过。覆盖：既有 v0.2 场景（多工作区、任务/绑定/digest、curator 提交与回滚、自动触发、预算、缺配置、写范围；归属改为显式路由）、8 个归属/路由/迁移/回滚/运行时账本守卫场景，以及 10 个归档场景（证据与候选合同、verifier pass/fail/超时、session/project close、过期自动归档与 laterContext、`L*` 不可当证据、失败不改状态、幂等、锁后扣费与重试幂等、零回合/无日志/已归档项目过滤与配置告警）。
 
 **真实 DSH 验收（v0.3，2026-12-25）**：DSH 0.3.0-rc.5 Desktop（Windows，临时 E2E vault）已验证插件加载、看板 API 200、跨站 403、404/405/400 校验、真实 `workspace_session_close`（~20s）与 `workspace_project_close`（~55s）归档、侧边栏「项目」+ main「工作区看板」+ 归档弹窗校验/取消；随后切回真实 vault 并重启，用户项目 `200-ab53` 与看板正常。**未验证**：真实 Desktop 长会话自动 curator/自动触发、真实 7 天过期自动归档（仅单测 + 假时钟）、真实路由首模型 step 与 mnemon recall 工具调用、Linux/macOS/CI。
 

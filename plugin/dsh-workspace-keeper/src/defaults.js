@@ -50,6 +50,8 @@ export const DEFAULT_CONFIG = {
     packageName: 'dsh-mnemon',
   },
   archive: {
+    autoSessionArchive: true,
+    maxAutoRunsPerDay: 6,
     sessionStaleDays: 7,
     laterSessionsMax: 3,
     laterAnchorsPerSession: 2,
@@ -123,6 +125,7 @@ export function normalizeConfig(raw) {
     ? cfg.mnemon.packageName : 'dsh-mnemon';
 
   const a = cfg.archive;
+  a.maxAutoRunsPerDay = Math.round(numberIn(a.maxAutoRunsPerDay, 6, 0, 1000));
   a.sessionStaleDays = numberIn(a.sessionStaleDays, 7, 0, 3650);
   a.laterSessionsMax = Math.round(numberIn(a.laterSessionsMax, 3, 0, 20));
   a.laterAnchorsPerSession = Math.round(numberIn(a.laterAnchorsPerSession, 2, 0, 10));

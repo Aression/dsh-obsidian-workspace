@@ -84,6 +84,22 @@ export function loadConfig(paths) {
   const warnings = [];
   if (readError) warnings.push('config.json 读取失败，使用默认配置：' + readError);
   if (raw && raw.schema && raw.schema !== 'dsh-workspace/config/v1') warnings.push('未知 config schema：' + raw.schema);
+  if (config.enabled !== false) {
+    if (config.triggers?.auto === true && config.triggers.maxAutoRunsPerDay <= 0) {
+      warnings.push('triggers.maxAutoRunsPerDay=0：curator 自动整理已被每日预算禁用。');
+    }
+    if (config.archive?.autoSessionArchive !== false) {
+      if (config.archive.maxAutoRunsPerDay <= 0) {
+        warnings.push('archive.maxAutoRunsPerDay=0：过期会话自动归档已被每日预算禁用。');
+      }
+      if (config.archive.autoAttemptsPerSession <= 0) {
+        warnings.push('archive.autoAttemptsPerSession=0：过期会话自动归档不会启动。');
+      }
+      if (config.archive.sessionStaleDays <= 0) {
+        warnings.push('archive.sessionStaleDays=0：会话可能被立即视为过期（仍需同项目后续会话）。');
+      }
+    }
+  }
   return { config, raw, warnings, readError };
 }
 
